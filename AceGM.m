@@ -225,9 +225,9 @@ static UIButton   *gFab   = nil;
         self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.28].CGColor;
 
         UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, 216, 22)];
-        title.text = @"AceGM v2 · 弹壳战机 1.6.0";
+        title.text = @"奶龙牛逼";
         title.textColor = [UIColor colorWithRed:0.4 green:1 blue:0.6 alpha:1];
-        title.font = [UIFont boldSystemFontOfSize:14];
+        title.font = [UIFont boldSystemFontOfSize:17];
         [self addSubview:title];
 
         self.dmgLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 32, 216, 18)];
@@ -470,7 +470,7 @@ static BOOL ensure_ui(void) {
             gFab.layer.borderWidth = 0;
             gFab.layer.cornerRadius = 0;
         } else {
-            [gFab setTitle:@"GM" forState:UIControlStateNormal];
+            [gFab setTitle:@"龙" forState:UIControlStateNormal];
             [gFab setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
             gFab.titleLabel.font = [UIFont boldSystemFontOfSize:16];
         }
