@@ -254,7 +254,7 @@ static UIWindow   *gWin   = nil;
     f.origin.x += d.x;
     f.origin.y += d.y;
     self.frame = f;
-    [g setTranslation:CGPointZero inView:self.superview];
+    [g setTranslation:CGPointMake(0, 0) inView:self.superview];
 }
 
 - (void)addButton:(NSString *)t y:(CGFloat)y action:(SEL)sel {
@@ -387,7 +387,7 @@ static UIWindowScene *current_scene(void) {
     f.origin.x += d.x;
     f.origin.y += d.y;
     gFab.frame = f;
-    [g setTranslation:CGPointZero inView:gFab.superview];
+    [g setTranslation:CGPointMake(0, 0) inView:gFab.superview];
 }
 @end
 
