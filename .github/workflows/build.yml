@@ -59,9 +59,9 @@ jobs:
         if: success()
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: stable-20261207
-          name: AceGM 稳定版（不改代码页）
-          body: 弹壳战机 1.6.0 注入式 GM 动态库（arm64）。本版移除了全部运行时改代码页的钩子（尺寸缩放/全解锁/错误静默），只写 __DATA 数据槽；无敌改为静态 cave 覆盖 get_IsInvincible / get_IsImmuneDamage，白名单只认玩家实体。
+          tag_name: stable-20261207-2
+          name: AceGM 稳定版 · 全功能（不改代码页）
+          body: 弹壳战机 1.6.0 注入式 GM 动态库（arm64）。零运行时改代码页，只写 __DATA 数据槽。功能：伤害 / 攻速 / 无敌(仅自己) / 绝对免伤四合一 / 翅膀能量常满 / 连击充能满 / 游戏加速(Time.timeScale)。
           files: AceGM.dylib
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
