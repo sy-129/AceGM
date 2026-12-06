@@ -59,9 +59,9 @@ jobs:
         if: success()
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v8
-          name: AceGM v8
-          body: 弹壳战机 1.6.0 注入式 GM 动态库 v8（arm64·诊断版）— 启动不自动打补丁，全部改为手动；长按悬浮球复制运行日志
+          tag_name: v9
+          name: AceGM v9
+          body: 弹壳战机 1.6.0 注入式 GM 动态库 v9（arm64）— 配合静态补丁 IPA 使用：dylib 只写 __DATA 数值槽，完全不碰代码页
           files: AceGM.dylib
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
