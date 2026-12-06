@@ -59,9 +59,9 @@ jobs:
         if: success()
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v13
-          name: AceGM v13
-          body: 弹壳战机 1.6.0 注入式 GM 动态库 v13（arm64）— 面板实时显示攻击者类型，用于标定伤害补丁的敌我判据；配 v18 静态包
+          tag_name: v14
+          name: AceGM v14
+          body: 弹壳战机 1.6.0 注入式 GM 动态库 v14（arm64）— 面板同时显示攻击者类型与目标 isHero 诊断值；配 v19 静态包
           files: AceGM.dylib
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
