@@ -62,6 +62,7 @@ static uint8_t gOrigInvincible[8];
 static uint8_t gOrigImmune[8];
 static int     gSpeedMul = 1;
 static BOOL    gInvOn    = NO;
+static BOOL    gCdOn     = NO;
 static BOOL    gAutoPatch = YES;  // 写数据槽是安全的，恢复自动
 static BOOL    gPatched   = NO;
 static void    try_patch(void);   // 前置声明
@@ -165,6 +166,8 @@ static void load_prefs(void) {
         if (d >= 1e5 && d <= 1e12) gDamageRaw = (uint64_t)d << 16;
     }
     if ([u objectForKey:@"nl2_speed"]) gSpeedMul = (int)[u integerForKey:@"nl2_speed"];
+    gInvOn = [u boolForKey:@"nl2_inv"];
+    gCdOn  = [u boolForKey:@"nl2_cd"];
     if (gSpeedMul < 1 || gSpeedMul > 20) gSpeedMul = 1;
     // 伤害兜底：低于 10 万视为脏数据，回到 8888M
     if ((gDamageRaw >> 16) < 100000ULL) gDamageRaw = 8888000000ULL << 16;
@@ -175,6 +178,8 @@ static void save_prefs(void) {
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
     [u setDouble:(double)(gDamageRaw >> 16) forKey:@"nl2_dmg"];
     [u setInteger:gSpeedMul forKey:@"nl2_speed"];
+    [u setBool:gInvOn forKey:@"nl2_inv"];
+    [u setBool:gCdOn  forKey:@"nl2_cd"];
     [u synchronize];
 }
 
@@ -190,6 +195,8 @@ static UIButton   *gFab   = nil;
 @property(nonatomic, strong) UILabel  *status;
 @property(nonatomic, strong) UISlider *dmgSlider;
 @property(nonatomic, strong) UISlider *spdSlider;
+@property(nonatomic, strong) UISwitch *invSwitch;
+@property(nonatomic, strong) UISwitch *cdSwitch;
 @end
 
 @implementation AceGMPanel
@@ -251,8 +258,32 @@ static double dmg_to_slider(double v) {
         [self.spdSlider addTarget:self action:@selector(onSpdSlide:) forControlEvents:UIControlEventValueChanged];
         [self addSubview:self.spdSlider];
 
+        UILabel *invL = [[UILabel alloc] initWithFrame:CGRectMake(16, 162, 150, 30)];
+        invL.text = @"无敌（仅自己）";
+        invL.textColor = [UIColor colorWithWhite:0.92 alpha:1];
+        invL.font = [UIFont systemFontOfSize:13];
+        [self addSubview:invL];
+
+        self.invSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(180, 162, 51, 31)];
+        self.invSwitch.onTintColor = [UIColor colorWithRed:0.92 green:0.16 blue:0.16 alpha:1];
+        self.invSwitch.on = gInvOn;
+        [self.invSwitch addTarget:self action:@selector(onInv:) forControlEvents:UIControlEventValueChanged];
+        [self addSubview:self.invSwitch];
+
+        UILabel *cdL = [[UILabel alloc] initWithFrame:CGRectMake(16, 200, 150, 30)];
+        cdL.text = @"无 CD（全局）";
+        cdL.textColor = [UIColor colorWithWhite:0.92 alpha:1];
+        cdL.font = [UIFont systemFontOfSize:13];
+        [self addSubview:cdL];
+
+        self.cdSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(180, 200, 51, 31)];
+        self.cdSwitch.onTintColor = [UIColor colorWithRed:0.2 green:0.75 blue:0.45 alpha:1];
+        self.cdSwitch.on = gCdOn;
+        [self.cdSwitch addTarget:self action:@selector(onCd:) forControlEvents:UIControlEventValueChanged];
+        [self addSubview:self.cdSwitch];
+
         UIButton *apply = [UIButton buttonWithType:UIButtonTypeSystem];
-        apply.frame = CGRectMake(16, 164, 228, 38);
+        apply.frame = CGRectMake(16, 240, 228, 38);
         [apply setTitle:@"重新写入数值" forState:UIControlStateNormal];
         apply.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
         apply.layer.cornerRadius = 10;
@@ -261,7 +292,7 @@ static double dmg_to_slider(double v) {
         [apply addTarget:self action:@selector(actReinstall) forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:apply];
 
-        self.status = [[UILabel alloc] initWithFrame:CGRectMake(16, 208, 228, 18)];
+        self.status = [[UILabel alloc] initWithFrame:CGRectMake(16, 284, 228, 18)];
         self.status.text = gBase ? @"就绪" : @"等基址";
         self.status.textColor = [UIColor colorWithWhite:0.6 alpha:1];
         self.status.font = [UIFont systemFontOfSize:11];
@@ -315,10 +346,26 @@ static double dmg_to_slider(double v) {
     save_prefs();
 }
 
+- (void)onInv:(UISwitch *)sw {
+    gInvOn = sw.isOn;
+    write_slot(3, gInvOn ? 1 : 0);
+    self.status.text = gInvOn ? @"无敌已开（仅玩家）" : @"无敌已关";
+    save_prefs();
+}
+
+- (void)onCd:(UISwitch *)sw {
+    gCdOn = sw.isOn;
+    write_slot(2, gCdOn ? 1 : 0);
+    self.status.text = gCdOn ? @"无CD已开（含敌方）" : @"无CD已关";
+    save_prefs();
+}
+
 - (void)actReinstall {
     if (!gBase) gBase = find_unityframework();
     install_damage(gDamageRaw);
     if (gSpeedMul > 1) install_speed(gSpeedMul);
+    write_slot(2, gCdOn ? 1 : 0);
+    write_slot(3, gInvOn ? 1 : 0);
     self.status.text = gBase ? @"已重装" : @"基址仍为空";
 }
 @end
@@ -398,7 +445,7 @@ static UIWindow *find_game_window(void) {
     if (!gHost) return;
     if (!gPanel) {
         CGSize s = gHost.bounds.size;
-        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.16, 260, 236)];
+        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.13, 260, 312)];
         [gHost addSubview:gPanel];
         gPanel.hidden = NO;
         acegm_log(@"面板已打开");
@@ -528,7 +575,7 @@ static void try_patch(void) {
 // ---------------------------------------------------------------- 入口
 __attribute__((constructor))
 static void acegm_init(void) {
-    acegm_log(@"================ AceGM dylib loaded v11 ================");
+    acegm_log(@"================ AceGM dylib loaded v12 ================");
 
     dispatch_async(dispatch_get_main_queue(), ^{
         load_prefs();
