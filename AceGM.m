@@ -136,7 +136,7 @@ static uintptr_t find_unityframework(void) {
 // ---------------------------------------------------------------- 数值槽
 // 补丁已静态写进 IPA：cave 从 __DATA 段尾 bss padding 里读数值。
 // dylib 只写这块可写内存，完全不碰代码页，绕开 codesign 校验。
-// 槽布局: +0x00 伤害raw(FP16.16)  +0x08 血量raw  +0x10 攻速倍率
+// 槽布局: +0x00 伤害raw(FP16.16)  +0x08 攻速倍率
 static const uintptr_t OFF_SLOT = 0xbcd7000;
 
 static void write_slot(int idx, uint64_t v) {
@@ -148,10 +148,8 @@ static void write_slot(int idx, uint64_t v) {
 
 static void install_damage(uint64_t raw) { write_slot(0, raw); }
 static void uninstall_damage(void)       { write_slot(0, 0); }
-static void install_hp(uint64_t raw)     { write_slot(1, raw); }
-static void uninstall_hp(void)           { write_slot(1, 0); }
-static void install_speed(int mul)       { gSpeedMul = mul; write_slot(2, (uint64_t)(mul > 1 ? mul : 0)); }
-static void uninstall_speed(void)        { gSpeedMul = 1; write_slot(2, 0); }
+static void install_speed(int mul)       { gSpeedMul = mul; write_slot(1, (uint64_t)(mul > 1 ? mul : 0)); }
+static void uninstall_speed(void)        { gSpeedMul = 1; write_slot(1, 0); }
 
 // 解锁 / 错误放行 / 绝对无敌 都是静态包里的固定补丁，这里只回报状态
 static void apply_unlocks(BOOL on)    { acegm_log(@"全解锁: 静态永久开启 (%d)", on); }
@@ -215,13 +213,12 @@ static UIButton   *gFab   = nil;
         self.dmgLabel.font = [UIFont systemFontOfSize:12];
         [self addSubview:self.dmgLabel];
 
-        [self addButton:@"设置伤害"      y:56  action:@selector(actDamage)];
-        [self addButton:[self speedTitle] y:92  action:@selector(actSpeed)];
-        [self addButton:gHpOn ? @"免伤: 开" : @"免伤: 关" y:128 action:@selector(actHp)];
-        [self addButton:@"全解锁: 永久开" y:164 action:@selector(actUnlock)];
-        [self addButton:@"重新写入数值"   y:200 action:@selector(actReinstall)];
+        [self addButton:@"设置伤害（手动输入）" y:56  action:@selector(actDamage)];
+        [self addButton:[self tierTitle]        y:92  action:@selector(actTier)];
+        [self addButton:[self speedTitle]       y:128 action:@selector(actSpeed)];
+        [self addButton:@"重新写入数值"          y:164 action:@selector(actReinstall)];
 
-        self.status = [[UILabel alloc] initWithFrame:CGRectMake(12, 238, 216, 18)];
+        self.status = [[UILabel alloc] initWithFrame:CGRectMake(12, 202, 216, 18)];
         self.status.text = gBase ? @"就绪" : @"补丁未装（等基址）";
         self.status.textColor = [UIColor colorWithWhite:0.75 alpha:1];
         self.status.font = [UIFont systemFontOfSize:11];
@@ -293,6 +290,26 @@ static UIButton   *gFab   = nil;
     self.status.text = gBase ? @"补丁已装" : @"基址未就绪";
 }
 
+- (NSString *)tierTitle {
+    uint64_t v = gDamageRaw >> 16;
+    if (v == 88800000ULL)   return @"档位: 88M";
+    if (v == 888000000ULL)  return @"档位: 888M";
+    if (v == 8888000000ULL) return @"档位: 8888M";
+    return [NSString stringWithFormat:@"档位: 自定义 %llu", v];
+}
+
+- (void)actTier {
+    static const uint64_t lv[3] = { 88800000ULL, 888000000ULL, 8888000000ULL };
+    int next = 0;
+    for (int k = 0; k < 3; k++) if ((gDamageRaw >> 16) == lv[k]) next = (k + 1) % 3;
+    gDamageRaw = lv[next] << 16;
+    install_damage(gDamageRaw);
+    [[self buttonAtY:92] setTitle:[self tierTitle] forState:UIControlStateNormal];
+    self.dmgLabel.text = [NSString stringWithFormat:@"当前伤害 %llu", gDamageRaw >> 16];
+    self.status.text = [NSString stringWithFormat:@"伤害 = %llu", gDamageRaw >> 16];
+    save_prefs();
+}
+
 - (NSString *)speedTitle {
     return [NSString stringWithFormat:@"攻速: %dx", gSpeedMul];
 }
@@ -304,20 +321,13 @@ static UIButton   *gFab   = nil;
     else if (gSpeedMul == 5) next = 10;
     else next = 1;
     if (next == 1) uninstall_speed(); else install_speed(next);
-    [[self buttonAtY:92] setTitle:[self speedTitle] forState:UIControlStateNormal];
+    [[self buttonAtY:128] setTitle:[self speedTitle] forState:UIControlStateNormal];
     save_prefs();
 }
 
 - (void)actInv {
     apply_invincible(!gInvOn);
     [[self buttonAtY:200] setTitle:gInvOn ? @"绝对无敌: 开" : @"绝对无敌: 关" forState:UIControlStateNormal];
-    save_prefs();
-}
-
-- (void)actHp {
-    gHpOn = !gHpOn;
-    if (gHpOn) install_hp(gHpRaw); else uninstall_hp();
-    [[self buttonAtY:128] setTitle:gHpOn ? @"免伤: 开" : @"免伤: 关" forState:UIControlStateNormal];
     save_prefs();
 }
 
@@ -337,7 +347,6 @@ static UIButton   *gFab   = nil;
 - (void)actReinstall {
     if (!gBase) gBase = find_unityframework();
     install_damage(gDamageRaw);
-    if (gHpOn) install_hp(gHpRaw);
     if (gUnlockOn) apply_unlocks(YES);
     if (gErrPassOn) apply_error_pass(YES);
     if (gInvOn) apply_invincible(YES);
@@ -421,7 +430,7 @@ static UIWindow *find_game_window(void) {
     if (!gHost) return;
     if (!gPanel) {
         CGSize s = gHost.bounds.size;
-        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.20, 240, 264)];
+        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.20, 240, 228)];
         [gHost addSubview:gPanel];
         gPanel.hidden = NO;
         acegm_log(@"面板已打开");
@@ -540,7 +549,6 @@ static void try_patch(void) {
     if (!gBase) return;
     save_originals_once();
     if (gDamageOn) install_damage(gDamageRaw);
-    if (gHpOn)     install_hp(gHpRaw);
     if (gSpeedMul > 1) install_speed(gSpeedMul);
     if (gInvOn)    apply_invincible(YES);
     if (gErrPassOn) apply_error_pass(YES);
@@ -552,7 +560,7 @@ static void try_patch(void) {
 // ---------------------------------------------------------------- 入口
 __attribute__((constructor))
 static void acegm_init(void) {
-    acegm_log(@"================ AceGM dylib loaded v9 ================");
+    acegm_log(@"================ AceGM dylib loaded v10 ================");
 
     dispatch_async(dispatch_get_main_queue(), ^{
         load_prefs();
