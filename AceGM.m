@@ -94,6 +94,12 @@ static BOOL     gUnlocksPatched = NO;
 static BOOL     gErrPatched = NO;
 static double   gScaleVal = 0.30;      // 0.05 ~ 1.00，0 = 关闭
 
+// ---- 静态 cave 驱动的新开关（只写数据槽，不改代码页）
+static BOOL     gWingOn   = NO;        // 翅膀能量常满   → 槽 +0x50
+static BOOL     gBatterOn = NO;        // 连击/充能满     → 槽 +0x58 / +0x60
+static uint64_t gBatterVal = 999;      // 连击返回值
+static double   gTimeScale = 1.0;      // 游戏加速（UnityEngine.Time.timeScale，官方 API 写入）
+
 // ---------------------------------------------------------------- 日志
 // 同时写 NSLog 和 Documents/AceGM.log（用户不开 syslog 也能自证加载）
 static NSMutableArray *gLogs = nil;
@@ -344,6 +350,51 @@ static void apply_error_pass(BOOL on) {
 // dylib 这边只写计数槽，完全不碰代码页。
 static void apply_invincible(BOOL on) { gInvOn = on; refresh_switches(); }
 
+// ---------------------------------------------------------------- 全程序集找类
+static void *il2_find_class(const char *ns, const char *name) {
+    if (!p_il2cpp_class_from_name) return NULL;
+    void *dom = p_il2cpp_domain_get ? p_il2cpp_domain_get() : NULL;
+    if (!dom) return NULL;
+    size_t n = 0;
+    void **asms = p_il2cpp_domain_get_assemblies ? p_il2cpp_domain_get_assemblies(dom, &n) : NULL;
+    for (size_t i = 0; asms && i < n; i++) {
+        void *img = p_il2cpp_assembly_get_image(asms[i]);
+        if (!img) continue;
+        void *k = p_il2cpp_class_from_name(img, ns, name);
+        if (k) return k;
+    }
+    return NULL;
+}
+
+// ---------------------------------------------------------------- 游戏加速
+// 走 IL2CPP 官方导出 API 写 UnityEngine.Time.timeScale 的静态字段。
+// 这是托管静态字段写入，不碰代码页、不需要 WorldBattle 实例，拿不到就什么都不做。
+static void apply_timescale(double v) {
+    gTimeScale = v;
+    if (!gBase) return;
+    load_il2cpp();
+    static void *(*f_field)(void *, const char *) = NULL;
+    static void (*f_set)(void *, void *) = NULL;
+    if (!f_field) f_field = dlsym(RTLD_DEFAULT, "il2cpp_class_get_field_from_name");
+    if (!f_set)   f_set   = dlsym(RTLD_DEFAULT, "il2cpp_field_static_set_value");
+    if (!f_field || !f_set) { acegm_log(@"时间缩放: 拿不到 il2cpp 字段 API"); return; }
+    static void *klass = NULL, *field = NULL;
+    if (!klass) klass = il2_find_class("UnityEngine", "Time");
+    if (!klass) { acegm_log(@"时间缩放: 找不到 UnityEngine.Time"); return; }
+    if (!field) field = f_field(klass, "timeScale");
+    if (!field) { acegm_log(@"时间缩放: 找不到 timeScale 字段"); return; }
+    float f = (float)v;
+    f_set(field, &f);
+    acegm_log(@"时间缩放 = %.2f", v);
+}
+
+// ---------------------------------------------------------------- 两个静态 cave 开关
+static void apply_wing(BOOL on)   { gWingOn = on;   write_slot(10, on ? 1 : 0);
+                                    acegm_log(@"翅膀能量常满 = %d", on); }
+static void apply_batter(BOOL on) { gBatterOn = on; write_slot(11, on ? 1 : 0);
+                                    write_slot(12, gBatterVal);
+                                    acegm_log(@"连击/充能满 = %d (值 %llu)", on, gBatterVal); }
+
 // ---------------------------------------------------------------- 设置记忆
 static void load_prefs(void) {
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
@@ -356,6 +407,12 @@ static void load_prefs(void) {
     gInvOn = [u boolForKey:@"nl2_inv"];
     gCdOn  = [u boolForKey:@"nl2_cd"];
     gImmuneOn = [u boolForKey:@"nl2_imm"];
+    gWingOn   = [u boolForKey:@"nl2_wing"];
+    gBatterOn = [u boolForKey:@"nl2_batter"];
+    double bt = [u doubleForKey:@"nl2_batval"];
+    if (bt >= 1 && bt <= 999999) gBatterVal = (uint64_t)bt;
+    double ts = [u doubleForKey:@"nl2_ts"];
+    if (ts >= 1.0 && ts <= 5.0) gTimeScale = ts; else gTimeScale = 1.0;
     gUnlockOn  = [u boolForKey:@"nl2_unlock"];
     gErrPassOn = [u boolForKey:@"nl2_err"];
     double sc = [u doubleForKey:@"nl2_scale"];
@@ -377,6 +434,10 @@ static void save_prefs(void) {
     [u setBool:gUnlockOn  forKey:@"nl2_unlock"];
     [u setBool:gErrPassOn forKey:@"nl2_err"];
     [u setDouble:gScaleVal forKey:@"nl2_scale"];
+    [u setBool:gWingOn   forKey:@"nl2_wing"];
+    [u setBool:gBatterOn forKey:@"nl2_batter"];
+    [u setDouble:(double)gBatterVal forKey:@"nl2_batval"];
+    [u setDouble:gTimeScale forKey:@"nl2_ts"];
     [u synchronize];
 }
 
@@ -400,41 +461,46 @@ static UIButton   *gFab   = nil;
 @property(nonatomic, strong) UISwitch *immSwitch;
 @property(nonatomic, strong) UISwitch *unlockSwitch;
 @property(nonatomic, strong) UISwitch *errSwitch;
+@property(nonatomic, strong) UISwitch *wingSwitch;
+@property(nonatomic, strong) UISwitch *batterSwitch;
+@property(nonatomic, strong) UISlider *tsSlider;
+@property(nonatomic, strong) UILabel  *tsLabel;
 @end
 
 // ---------------------------------------------------------------- 能力清单（写进浮空窗）
 static NSString *acegm_caps_text(void) {
     NSArray *lines = @[
-        @"奶龙浮空窗 · 能力清单（AceGM v15）",
+        @"奶龙浮空窗 · 能力清单（稳定版）",
         @"",
-        @"【已装载 · 现在就能用】",
-        @"1. 伤害倍率：cave 接管 CharacterComponentOnHit.CalculateDamage 返回值，1e6~1e10 可调",
-        @"2. 攻速 1~20x：GetAttackSpeed 尾部改跳倍率块",
-        @"3. 飞机尺寸 0.05~1.00x：GetCurrentRenderScale 入口 hook，cave 先调 get_IsHero",
-        @"   只缩玩家本体，怪不动；尺寸走 Q16.16 数据槽，0 = 关闭",
-        @"4. 全解锁 9 点：IsPilotUnlocked / IsActivateSkin / GetSkinStar / WeaponItemData.IsUnlock",
-        @"   AllowAirplaneSkinUnlock / AllowAirplaneSkinUpgrade / IsSkinActiveAvailable",
-        @"   IsSkinUpStarAvailable / BulletData.get_DisableExplosion",
-        @"5. 错误静默：CommonResponse.get_ResCode()→0，全协议栈回包当成功；",
-        @"   详情回调 cbz w1→nop，本地不弹「未知错误」",
-        @"6. 无敌 / 无 CD：血量 cave + 攻速 cave 双路",
-        @"7. 浮窗自维护：每 1.5s 把球和面板挂回最上层，切场景/重开不丢",
-        @"8. 长按球 1s：复制全部日志到剪贴板",
-        @"9. 所有补丁可热还原：开关一关就写回原字节",
+        @"【已装载 · 打开开关即可用】",
+        @"1. 伤害：静态 cave 接管 CharacterComponentOnHit.CalculateDamage 返回值",
+        @"   1e6~1e10 可调，只对「攻击者类型 = 12」生效，敌机伤害保持原版",
+        @"2. 攻速 1~20x：IntervalTrigger cave，interval = interval / 倍率，最小 1",
+        @"3. 无敌（仅自己）：cave 覆盖 EntityCharacter.get_IsInvincible / get_IsImmuneDamage",
+        @"   判 this->klass，白名单只认 EntityHero / EntityHeroNormal，怪物进不去",
+        @"4. 绝对免伤四合一：IsImmuneSelect / IsImmuneControl / IsImmuneDeBuff",
+        @"   / IsPhysicalDetectionImmune，同一份 klass 白名单",
+        @"5. 翅膀能量常满：EntityHero.get_IsWingEnergyFull → 1",
+        @"6. 连击/充能满：EntityHero.get_BatterCount → 999",
+        @"7. 游戏加速 1~5x：IL2CPP 官方 API 写 UnityEngine.Time.timeScale 静态字段",
         @"",
-        @"【可加 · 锚点已验证，说一句就写】",
-        @"· 秒杀位 0x10000（CalculateDamage 第二参数 orr）",
-        @"· 弹速/分裂弹/弹幕数量（BulletData scale 族）",
-        @"· 拾取范围、掉落率（hpDropRate / expDropRate）",
-        @"· 受击间隔 HittedInterval（无敌帧）",
-        @"· 皮肤全 5 星、技能全开（Role_SkinStar 表打桩）",
-        @"· 局内透视、敌人血条常显",
-        @"· 波次跳过、地图 buff 直接给",
-        @"· 本地结算金币/经验倍率",
-        @"· 存档读写（BattleSaveDataUploadResult）",
+        @"【为什么这一版不会闪退】",
+        @"· 全程序零 patch_bytes / mprotect，一次都不改代码页",
+        @"  （未越狱机上 mprotect __TEXT 会让签名失效，系统直接终止进程）",
+        @"· dylib 只写 __DATA 段尾 bss：伤害+0x00 攻速+0x08 翅膀+0x50",
+        @"  连击+0x58/+0x60 免疫计数+0x40 无敌计数+0x48 klass数组+0x80",
+        @"· 每段 cave 未命中开关时原样复刻原指令再跳回原流程",
+        @"  命中时只 return 常量，不碰栈、不调用任何引擎函数",
+        @"· 开关全关 = 原版行为",
         @"",
-        @"所有偏移只对 1.6.0（UnityFramework 201,651,968B）有效。",
-        @"换版本先用 arm64dis.py 复核再改。",
+        @"【已验证这条路走不通，别再问我要】",
+        @"· 暴击/暴伤 GetRandomDamageFactorPairs 返回集合对象，硬改返回值必崩",
+        @"· 移速 SetMove 存的是字节枚举 strb w20,[x19,#1912]，不是速度",
+        @"· 时间暂停 PauseFrame / 跳波 SetBattleWave / 结算成功 IsBattleEndSuccess",
+        @"  都要 WorldBattle 实例或非静态调用，没有静态单例锚点，盲调必崩",
+        @"· 全解锁 / 错误静默 / 飞机尺寸：都得运行时改代码页，已永久停用",
+        @"",
+        @"所有偏移只对 1.6.0（UnityFramework 201,651,968 字节）有效。",
     ];
     return [lines componentsJoinedByString:@"\n"];
 }
@@ -612,7 +678,48 @@ static double dmg_to_slider(double v) {
         immSub.font = [UIFont systemFontOfSize:10];
         [self addSubview:immSub];
 
-        self.status = [[UILabel alloc] initWithFrame:CGRectMake(16, 538, 228, 18)];
+        // ---- 翅膀能量常满（静态 cave 覆盖 EntityHero.get_IsWingEnergyFull）
+        UILabel *wgL = [[UILabel alloc] initWithFrame:CGRectMake(16, 566, 180, 30)];
+        wgL.text = @"翅膀能量常满（大招）";
+        wgL.textColor = [UIColor colorWithWhite:0.92 alpha:1];
+        wgL.font = [UIFont systemFontOfSize:13];
+        [self addSubview:wgL];
+
+        self.wingSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(180, 566, 51, 31)];
+        self.wingSwitch.onTintColor = [UIColor colorWithRed:0.2 green:0.75 blue:0.45 alpha:1];
+        self.wingSwitch.on = gWingOn;
+        [self.wingSwitch addTarget:self action:@selector(onWing:) forControlEvents:UIControlEventValueChanged];
+        [self addSubview:self.wingSwitch];
+
+        // ---- 连击/充能满（静态 cave 覆盖 EntityHero.get_BatterCount）
+        UILabel *btL = [[UILabel alloc] initWithFrame:CGRectMake(16, 604, 180, 30)];
+        btL.text = @"连击/充能满";
+        btL.textColor = [UIColor colorWithWhite:0.92 alpha:1];
+        btL.font = [UIFont systemFontOfSize:13];
+        [self addSubview:btL];
+
+        self.batterSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(180, 604, 51, 31)];
+        self.batterSwitch.onTintColor = [UIColor colorWithRed:0.2 green:0.75 blue:0.45 alpha:1];
+        self.batterSwitch.on = gBatterOn;
+        [self.batterSwitch addTarget:self action:@selector(onBatter:) forControlEvents:UIControlEventValueChanged];
+        [self addSubview:self.batterSwitch];
+
+        // ---- 游戏加速（UnityEngine.Time.timeScale，IL2CPP 静态字段写入）
+        self.tsLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 642, 228, 20)];
+        self.tsLabel.textColor = [UIColor colorWithWhite:0.92 alpha:1];
+        self.tsLabel.font = [UIFont systemFontOfSize:13];
+        [self addSubview:self.tsLabel];
+
+        self.tsSlider = [[UISlider alloc] initWithFrame:CGRectMake(16, 662, 228, 30)];
+        self.tsSlider.minimumValue = 1.0f;
+        self.tsSlider.maximumValue = 5.0f;
+        self.tsSlider.minimumTrackTintColor = [UIColor colorWithRed:0.35 green:0.6 blue:1 alpha:1];
+        self.tsSlider.maximumTrackTintColor = [UIColor colorWithWhite:0.3 alpha:1];
+        self.tsSlider.thumbTintColor = [UIColor whiteColor];
+        [self.tsSlider addTarget:self action:@selector(onTsSlide:) forControlEvents:UIControlEventValueChanged];
+        [self addSubview:self.tsSlider];
+
+        self.status = [[UILabel alloc] initWithFrame:CGRectMake(16, 706, 228, 18)];
         self.status.text = gBase ? @"就绪" : @"等基址";
         self.status.textColor = [UIColor colorWithWhite:0.6 alpha:1];
         self.status.font = [UIFont systemFontOfSize:11];
@@ -653,6 +760,9 @@ static double dmg_to_slider(double v) {
     self.cdSwitch.on = NO;
     self.immSwitch.on = gImmuneOn;
     self.invSwitch.on = gInvOn;
+    self.wingSwitch.on = gWingOn;
+    self.batterSwitch.on = gBatterOn;
+    [self refreshTS];
 }
 
 - (void)onScaleSlide:(UISlider *)sl {
@@ -781,6 +891,35 @@ static double dmg_to_slider(double v) {
     save_prefs();
 }
 
+- (void)refreshTS {
+    self.tsLabel.text = [NSString stringWithFormat:@"游戏加速  %.1fx", gTimeScale];
+    self.tsSlider.value = (float)gTimeScale;
+}
+
+- (void)onWing:(UISwitch *)sw {
+    if (!gBase) gBase = find_unityframework();
+    apply_wing(sw.isOn);
+    self.status.text = sw.isOn ? @"翅膀能量常满已开" : @"翅膀能量已关";
+    save_prefs();
+}
+
+- (void)onBatter:(UISwitch *)sw {
+    if (!gBase) gBase = find_unityframework();
+    apply_batter(sw.isOn);
+    self.status.text = sw.isOn ? @"连击/充能已满" : @"连击已关";
+    save_prefs();
+}
+
+- (void)onTsSlide:(UISlider *)sl {
+    if (!gBase) gBase = find_unityframework();
+    double v = (double)((int)(sl.value * 2.0 + 0.5)) / 2.0;   // 0.5 步进
+    if (v < 1.0) v = 1.0;
+    apply_timescale(v);
+    [self refreshTS];
+    self.status.text = @"时间缩放已写入";
+    save_prefs();
+}
+
 - (void)onCd:(UISwitch *)sw {
     gCdOn = sw.isOn;
     write_slot(2, gCdOn ? 1 : 0);
@@ -800,7 +939,10 @@ static double dmg_to_slider(double v) {
     install_damage(gDamageRaw);
     if (gSpeedMul > 1) install_speed(gSpeedMul);
     refresh_switches();
-    self.status.text = gBase ? @"已重装" : @"基址仍为空";
+    apply_wing(gWingOn);
+    apply_batter(gBatterOn);
+    apply_timescale(gTimeScale);
+    self.status.text = gBase ? @"已重装（只写数据槽）" : @"基址仍为空";
 }
 @end
 
@@ -879,7 +1021,7 @@ static UIWindow *find_game_window(void) {
     if (!gHost) return;
     if (!gPanel) {
         CGSize s = gHost.bounds.size;
-        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.09, 260, 566)];
+        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.05, 260, 730)];
         [gHost addSubview:gPanel];
         gPanel.hidden = NO;
         acegm_log(@"面板已打开");
@@ -1006,6 +1148,9 @@ static void try_patch(void) {
     if (gDamageOn) install_damage(gDamageRaw);
     if (gSpeedMul > 1) install_speed(gSpeedMul);
     refresh_switches();          // 无敌 + 绝对免伤的白名单计数
+    apply_wing(gWingOn);
+    apply_batter(gBatterOn);
+    apply_timescale(gTimeScale);
     gPatched = YES;
     acegm_log(@"补丁全部就绪 base=0x%lx dmg=%llu", (unsigned long)gBase, gDamageRaw >> 16);
 }
@@ -1028,6 +1173,7 @@ static void acegm_init(void) {
         NSTimer *t = [NSTimer timerWithTimeInterval:0.3 repeats:YES block:^(NSTimer *tm) {
             tries++;
             try_patch();
+            if (gTimeScale != 1.0) apply_timescale(gTimeScale);   // Time 静态类可能晚就绪，重试无害
             if (ensure_ui()) {
                 acegm_log(@"引导完成 第%d次尝试 base=%s", tries, gBase ? "OK" : "未找到");
                 [tm invalidate];
