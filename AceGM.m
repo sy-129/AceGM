@@ -159,25 +159,22 @@ static void apply_invincible(BOOL on) { acegm_log(@"绝对无敌: 本版未静�
 // ---------------------------------------------------------------- 设置记忆
 static void load_prefs(void) {
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
-    if ([u objectForKey:@"nl_dmg"])    gDamageRaw = (uint64_t)[u integerForKey:@"nl_dmg"] << 16;
-    if ([u objectForKey:@"nl_speed"])  gSpeedMul  = (int)[u integerForKey:@"nl_speed"];
-    if ([u objectForKey:@"nl_hp"])     gHpOn      = [u boolForKey:@"nl_hp"];
-    if ([u objectForKey:@"nl_inv"])    gInvOn     = [u boolForKey:@"nl_inv"];
-    if ([u objectForKey:@"nl_unlock"]) gUnlockOn  = [u boolForKey:@"nl_unlock"];
-    if ([u objectForKey:@"nl_err"])    gErrPassOn = [u boolForKey:@"nl_err"];
-    if (gSpeedMul < 1) gSpeedMul = 1;
-    acegm_log(@"读设置: 伤害=%llu 攻速=%dx 免伤=%d 无敌=%d 解锁=%d 放行=%d",
-              gDamageRaw >> 16, gSpeedMul, gHpOn, gInvOn, gUnlockOn, gErrPassOn);
+    // 新键名：旧版存过 1 和溢出值，直接作废，从默认值起算
+    if ([u objectForKey:@"nl2_dmg"]) {
+        double d = [u doubleForKey:@"nl2_dmg"];
+        if (d >= 1e5 && d <= 1e12) gDamageRaw = (uint64_t)d << 16;
+    }
+    if ([u objectForKey:@"nl2_speed"]) gSpeedMul = (int)[u integerForKey:@"nl2_speed"];
+    if (gSpeedMul < 1 || gSpeedMul > 20) gSpeedMul = 1;
+    // 伤害兜底：低于 10 万视为脏数据，回到 8888M
+    if ((gDamageRaw >> 16) < 100000ULL) gDamageRaw = 8888000000ULL << 16;
+    acegm_log(@"读设置: 伤害=%llu 攻速=%dx", gDamageRaw >> 16, gSpeedMul);
 }
 
 static void save_prefs(void) {
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
-    [u setInteger:(NSInteger)(gDamageRaw >> 16) forKey:@"nl_dmg"];
-    [u setInteger:gSpeedMul  forKey:@"nl_speed"];
-    [u setBool:gHpOn         forKey:@"nl_hp"];
-    [u setBool:gInvOn        forKey:@"nl_inv"];
-    [u setBool:gUnlockOn     forKey:@"nl_unlock"];
-    [u setBool:gErrPassOn    forKey:@"nl_err"];
+    [u setDouble:(double)(gDamageRaw >> 16) forKey:@"nl2_dmg"];
+    [u setInteger:gSpeedMul forKey:@"nl2_speed"];
     [u synchronize];
 }
 
@@ -188,168 +185,139 @@ static AceGMPanel *gPanel = nil;
 static UIButton   *gFab   = nil;
 
 @interface AceGMPanel : UIView
-@property(nonatomic, strong) UILabel *dmgLabel;
-@property(nonatomic, strong) UILabel *status;
+@property(nonatomic, strong) UILabel  *dmgLabel;
+@property(nonatomic, strong) UILabel  *spdLabel;
+@property(nonatomic, strong) UILabel  *status;
+@property(nonatomic, strong) UISlider *dmgSlider;
+@property(nonatomic, strong) UISlider *spdSlider;
 @end
 
 @implementation AceGMPanel
 
+// 1.23K / 4.56M / 8.89B
+static NSString *fmt_num(uint64_t v) {
+    if (v >= 1000000000ULL) return [NSString stringWithFormat:@"%.2fB", (double)v / 1e9];
+    if (v >= 1000000ULL)    return [NSString stringWithFormat:@"%.2fM", (double)v / 1e6];
+    if (v >= 1000ULL)       return [NSString stringWithFormat:@"%.1fK", (double)v / 1e3];
+    return [NSString stringWithFormat:@"%llu", v];
+}
+
+// 伤害滑块 0~1 映射到 1e6 ~ 1e10（对数，低端够用高端能拉满）
+static double slider_to_dmg(double pct) { return pow(10.0, 6.0 + pct * 4.0); }
+static double dmg_to_slider(double v) {
+    if (v < 1e6) v = 1e6;
+    if (v > 1e10) v = 1e10;
+    return (log10(v) - 6.0) / 4.0;
+}
+
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
-        self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.94];
-        self.layer.cornerRadius = 12;
+        self.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.95];
+        self.layer.cornerRadius = 16;
         self.layer.borderWidth = 1;
-        self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.28].CGColor;
+        self.layer.borderColor = [UIColor colorWithRed:0.92 green:0.16 blue:0.16 alpha:0.9].CGColor;
 
-        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, 216, 22)];
+        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 10, 228, 26)];
         title.text = @"奶龙牛逼";
-        title.textColor = [UIColor colorWithRed:0.4 green:1 blue:0.6 alpha:1];
-        title.font = [UIFont boldSystemFontOfSize:17];
+        title.textColor = [UIColor colorWithRed:1 green:0.42 blue:0.30 alpha:1];
+        title.font = [UIFont boldSystemFontOfSize:18];
         [self addSubview:title];
 
-        self.dmgLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 32, 216, 18)];
-        self.dmgLabel.text = [NSString stringWithFormat:@"当前伤害 %llu", gDamageRaw >> 16];
-        self.dmgLabel.textColor = [UIColor colorWithWhite:0.85 alpha:1];
-        self.dmgLabel.font = [UIFont systemFontOfSize:12];
+        self.dmgLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 44, 228, 20)];
+        self.dmgLabel.textColor = [UIColor colorWithWhite:0.92 alpha:1];
+        self.dmgLabel.font = [UIFont systemFontOfSize:13];
         [self addSubview:self.dmgLabel];
 
-        [self addButton:@"设置伤害（手动输入）" y:56  action:@selector(actDamage)];
-        [self addButton:[self tierTitle]        y:92  action:@selector(actTier)];
-        [self addButton:[self speedTitle]       y:128 action:@selector(actSpeed)];
-        [self addButton:@"重新写入数值"          y:164 action:@selector(actReinstall)];
+        self.dmgSlider = [[UISlider alloc] initWithFrame:CGRectMake(16, 66, 228, 30)];
+        self.dmgSlider.minimumValue = 0.0;
+        self.dmgSlider.maximumValue = 1.0;
+        self.dmgSlider.minimumTrackTintColor = [UIColor colorWithRed:0.92 green:0.16 blue:0.16 alpha:1];
+        self.dmgSlider.maximumTrackTintColor = [UIColor colorWithWhite:0.3 alpha:1];
+        self.dmgSlider.thumbTintColor = [UIColor whiteColor];
+        [self.dmgSlider addTarget:self action:@selector(onDmgSlide:) forControlEvents:UIControlEventValueChanged];
+        [self addSubview:self.dmgSlider];
 
-        self.status = [[UILabel alloc] initWithFrame:CGRectMake(12, 202, 216, 18)];
-        self.status.text = gBase ? @"就绪" : @"补丁未装（等基址）";
-        self.status.textColor = [UIColor colorWithWhite:0.75 alpha:1];
+        self.spdLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 104, 228, 20)];
+        self.spdLabel.textColor = [UIColor colorWithWhite:0.92 alpha:1];
+        self.spdLabel.font = [UIFont systemFontOfSize:13];
+        [self addSubview:self.spdLabel];
+
+        self.spdSlider = [[UISlider alloc] initWithFrame:CGRectMake(16, 126, 228, 30)];
+        self.spdSlider.minimumValue = 1.0;
+        self.spdSlider.maximumValue = 20.0;
+        self.spdSlider.minimumTrackTintColor = [UIColor colorWithRed:0.2 green:0.75 blue:0.45 alpha:1];
+        self.spdSlider.maximumTrackTintColor = [UIColor colorWithWhite:0.3 alpha:1];
+        self.spdSlider.thumbTintColor = [UIColor whiteColor];
+        [self.spdSlider addTarget:self action:@selector(onSpdSlide:) forControlEvents:UIControlEventValueChanged];
+        [self addSubview:self.spdSlider];
+
+        UIButton *apply = [UIButton buttonWithType:UIButtonTypeSystem];
+        apply.frame = CGRectMake(16, 164, 228, 38);
+        [apply setTitle:@"重新写入数值" forState:UIControlStateNormal];
+        apply.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
+        apply.layer.cornerRadius = 10;
+        [apply setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        apply.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+        [apply addTarget:self action:@selector(actReinstall) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:apply];
+
+        self.status = [[UILabel alloc] initWithFrame:CGRectMake(16, 208, 228, 18)];
+        self.status.text = gBase ? @"就绪" : @"等基址";
+        self.status.textColor = [UIColor colorWithWhite:0.6 alpha:1];
         self.status.font = [UIFont systemFontOfSize:11];
         [self addSubview:self.status];
 
+        [self refreshUI];
+
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
+        pan.minimumNumberOfTouches = 1;
         [self addGestureRecognizer:pan];
     }
     return self;
 }
 
 - (void)onPan:(UIPanGestureRecognizer *)g {
+    // 只在标题/空白区拖动，避免抢滑块的触摸
+    CGPoint p = [g locationInView:self];
+    if (g.state == UIGestureRecognizerStateBegan && p.y > 36) return;
     if (g.state != UIGestureRecognizerStateChanged) return;
     CGPoint d = [g translationInView:self.superview];
     CGRect f = self.frame;
-    f.origin.x += d.x;
-    f.origin.y += d.y;
+    f.origin.x += d.x; f.origin.y += d.y;
     self.frame = f;
     [g setTranslation:CGPointMake(0, 0) inView:self.superview];
 }
 
-- (void)addButton:(NSString *)t y:(CGFloat)y action:(SEL)sel {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    b.frame = CGRectMake(12, y, 216, 32);
-    [b setTitle:t forState:UIControlStateNormal];
-    b.backgroundColor = [UIColor colorWithWhite:0.2 alpha:1];
-    b.layer.cornerRadius = 7;
-    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:13];
-    [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
-    [self addSubview:b];
-    b.tag = (NSInteger)y;
-}
-
-- (UIButton *)buttonAtY:(CGFloat)y {
-    for (UIView *v in self.subviews)
-        if ([v isKindOfClass:[UIButton class]] && v.tag == (NSInteger)y) return (UIButton *)v;
-    return nil;
-}
-
-// 键盘问题：非 key window 里的 UITextField 弹不出键盘 → 改用系统弹窗输入
-- (void)actDamage {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"伤害值"
-                                message:@"直接填数字，例如 8888000000"
-                         preferredStyle:UIAlertControllerStyleAlert];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.keyboardType = UIKeyboardTypeNumberPad;
-        tf.text = [NSString stringWithFormat:@"%llu", gDamageRaw >> 16];
-    }];
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    __weak AceGMPanel *wk = self;
-    [ac addAction:[UIAlertAction actionWithTitle:@"应用" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        uint64_t v = strtoull(ac.textFields.firstObject.text.UTF8String, NULL, 10);
-        if (v < 1) { wk.status.text = @"数值无效"; return; }
-        gDamageRaw = v << 16;
-        install_damage(gDamageRaw);
-        wk.dmgLabel.text = [NSString stringWithFormat:@"当前伤害 %llu", v];
-        wk.status.text = [NSString stringWithFormat:@"伤害已应用 = %llu", v];
-        save_prefs();
-    }]];
-    UIViewController *vc = gHostWin.rootViewController;
-    if (vc) [vc presentViewController:ac animated:YES completion:nil];
-}
-
-- (void)actPatch {
-    gAutoPatch = YES;
-    gPatched = NO;
-    try_patch();
-    self.status.text = gBase ? @"补丁已装" : @"基址未就绪";
-}
-
-- (NSString *)tierTitle {
+- (void)refreshUI {
     uint64_t v = gDamageRaw >> 16;
-    if (v == 88800000ULL)   return @"档位: 88M";
-    if (v == 888000000ULL)  return @"档位: 888M";
-    if (v == 8888000000ULL) return @"档位: 8888M";
-    return [NSString stringWithFormat:@"档位: 自定义 %llu", v];
+    self.dmgLabel.text = [NSString stringWithFormat:@"伤害  %@   (%llu)", fmt_num(v), v];
+    self.spdLabel.text = [NSString stringWithFormat:@"攻速  %dx", gSpeedMul];
+    self.dmgSlider.value = (float)dmg_to_slider((double)v);
+    self.spdSlider.value = (float)gSpeedMul;
 }
 
-- (void)actTier {
-    static const uint64_t lv[3] = { 88800000ULL, 888000000ULL, 8888000000ULL };
-    int next = 0;
-    for (int k = 0; k < 3; k++) if ((gDamageRaw >> 16) == lv[k]) next = (k + 1) % 3;
-    gDamageRaw = lv[next] << 16;
+- (void)onDmgSlide:(UISlider *)sl {
+    uint64_t v = (uint64_t)slider_to_dmg(sl.value);
+    gDamageRaw = v << 16;
     install_damage(gDamageRaw);
-    [[self buttonAtY:92] setTitle:[self tierTitle] forState:UIControlStateNormal];
-    self.dmgLabel.text = [NSString stringWithFormat:@"当前伤害 %llu", gDamageRaw >> 16];
-    self.status.text = [NSString stringWithFormat:@"伤害 = %llu", gDamageRaw >> 16];
+    self.dmgLabel.text = [NSString stringWithFormat:@"伤害  %@   (%llu)", fmt_num(v), v];
+    self.status.text = @"已写入";
     save_prefs();
 }
 
-- (NSString *)speedTitle {
-    return [NSString stringWithFormat:@"攻速: %dx", gSpeedMul];
-}
-
-- (void)actSpeed {
-    int next = 1;
-    if (gSpeedMul == 1) next = 2;
-    else if (gSpeedMul == 2) next = 5;
-    else if (gSpeedMul == 5) next = 10;
-    else next = 1;
-    if (next == 1) uninstall_speed(); else install_speed(next);
-    [[self buttonAtY:128] setTitle:[self speedTitle] forState:UIControlStateNormal];
-    save_prefs();
-}
-
-- (void)actInv {
-    apply_invincible(!gInvOn);
-    [[self buttonAtY:200] setTitle:gInvOn ? @"绝对无敌: 开" : @"绝对无敌: 关" forState:UIControlStateNormal];
-    save_prefs();
-}
-
-- (void)actUnlock {
-    self.status.text = @"全解锁是静态补丁，永久生效";
-    [[self buttonAtY:236] setTitle:gUnlockOn ? @"全解锁: 开" : @"全解锁: 关" forState:UIControlStateNormal];
-    save_prefs();
-}
-
-- (void)actErr {
-    gErrPassOn = !gErrPassOn;
-    apply_error_pass(gErrPassOn);
-    [[self buttonAtY:272] setTitle:gErrPassOn ? @"错误放行: 开" : @"错误放行: 关" forState:UIControlStateNormal];
+- (void)onSpdSlide:(UISlider *)sl {
+    int mul = (int)roundf(sl.value);
+    if (mul < 1) mul = 1;
+    if (mul > 20) mul = 20;
+    install_speed(mul);
+    self.spdLabel.text = [NSString stringWithFormat:@"攻速  %dx", mul];
+    self.status.text = @"已写入";
     save_prefs();
 }
 
 - (void)actReinstall {
     if (!gBase) gBase = find_unityframework();
     install_damage(gDamageRaw);
-    if (gUnlockOn) apply_unlocks(YES);
-    if (gErrPassOn) apply_error_pass(YES);
-    if (gInvOn) apply_invincible(YES);
     if (gSpeedMul > 1) install_speed(gSpeedMul);
     self.status.text = gBase ? @"已重装" : @"基址仍为空";
 }
@@ -430,7 +398,7 @@ static UIWindow *find_game_window(void) {
     if (!gHost) return;
     if (!gPanel) {
         CGSize s = gHost.bounds.size;
-        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.20, 240, 228)];
+        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.16, 260, 236)];
         [gHost addSubview:gPanel];
         gPanel.hidden = NO;
         acegm_log(@"面板已打开");
@@ -560,7 +528,7 @@ static void try_patch(void) {
 // ---------------------------------------------------------------- 入口
 __attribute__((constructor))
 static void acegm_init(void) {
-    acegm_log(@"================ AceGM dylib loaded v10 ================");
+    acegm_log(@"================ AceGM dylib loaded v11 ================");
 
     dispatch_async(dispatch_get_main_queue(), ^{
         load_prefs();
