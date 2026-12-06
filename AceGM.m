@@ -193,6 +193,7 @@ static UIButton   *gFab   = nil;
 @property(nonatomic, strong) UILabel  *dmgLabel;
 @property(nonatomic, strong) UILabel  *spdLabel;
 @property(nonatomic, strong) UILabel  *status;
+@property(nonatomic, strong) UILabel  *typeLabel;
 @property(nonatomic, strong) UISlider *dmgSlider;
 @property(nonatomic, strong) UISlider *spdSlider;
 @property(nonatomic, strong) UISwitch *invSwitch;
@@ -282,8 +283,14 @@ static double dmg_to_slider(double v) {
         [self.cdSwitch addTarget:self action:@selector(onCd:) forControlEvents:UIControlEventValueChanged];
         [self addSubview:self.cdSwitch];
 
+        self.typeLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 236, 228, 18)];
+        self.typeLabel.text = @"攻击者类型: -";
+        self.typeLabel.textColor = [UIColor colorWithRed:1 green:0.8 blue:0.3 alpha:1];
+        self.typeLabel.font = [UIFont systemFontOfSize:11];
+        [self addSubview:self.typeLabel];
+
         UIButton *apply = [UIButton buttonWithType:UIButtonTypeSystem];
-        apply.frame = CGRectMake(16, 240, 228, 38);
+        apply.frame = CGRectMake(16, 262, 228, 38);
         [apply setTitle:@"重新写入数值" forState:UIControlStateNormal];
         apply.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
         apply.layer.cornerRadius = 10;
@@ -292,13 +299,14 @@ static double dmg_to_slider(double v) {
         [apply addTarget:self action:@selector(actReinstall) forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:apply];
 
-        self.status = [[UILabel alloc] initWithFrame:CGRectMake(16, 284, 228, 18)];
+        self.status = [[UILabel alloc] initWithFrame:CGRectMake(16, 306, 228, 18)];
         self.status.text = gBase ? @"就绪" : @"等基址";
         self.status.textColor = [UIColor colorWithWhite:0.6 alpha:1];
         self.status.font = [UIFont systemFontOfSize:11];
         [self addSubview:self.status];
 
         [self refreshUI];
+        [self startTypeWatch];
 
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
         pan.minimumNumberOfTouches = 1;
@@ -344,6 +352,27 @@ static double dmg_to_slider(double v) {
     self.spdLabel.text = [NSString stringWithFormat:@"攻速  %dx", mul];
     self.status.text = @"已写入";
     save_prefs();
+}
+
+- (void)startTypeWatch {
+    NSTimer *t = [NSTimer timerWithTimeInterval:0.4 repeats:YES block:^(NSTimer *tm) {
+        uint32_t v = 0;
+        if (gBase) v = *(volatile uint32_t *)(gBase + OFF_SLOT + 0x20);
+        NSString *s = @"-";
+        switch (v) {
+            case 0:  s = @"None(0)"; break;
+            case 1:  s = @"Hero(1)"; break;
+            case 2:  s = @"Monster(2)"; break;
+            case 3:  s = @"Boss(3)"; break;
+            case 4:  s = @"Npc(4)"; break;
+            case 9:  s = @"WorldBoss(9)"; break;
+            case 10: s = @"Elite(10)"; break;
+            case 11: s = @"Bullet(11)"; break;
+            default: break;
+        }
+        self.typeLabel.text = [NSString stringWithFormat:@"攻击者类型: %@ [%u]", s, v];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
 }
 
 - (void)onInv:(UISwitch *)sw {
@@ -445,7 +474,7 @@ static UIWindow *find_game_window(void) {
     if (!gHost) return;
     if (!gPanel) {
         CGSize s = gHost.bounds.size;
-        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.13, 260, 312)];
+        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.11, 260, 332)];
         [gHost addSubview:gPanel];
         gPanel.hidden = NO;
         acegm_log(@"面板已打开");
@@ -575,7 +604,7 @@ static void try_patch(void) {
 // ---------------------------------------------------------------- 入口
 __attribute__((constructor))
 static void acegm_init(void) {
-    acegm_log(@"================ AceGM dylib loaded v12 ================");
+    acegm_log(@"================ AceGM dylib loaded v13 ================");
 
     dispatch_async(dispatch_get_main_queue(), ^{
         load_prefs();
