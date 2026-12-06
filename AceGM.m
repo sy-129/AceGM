@@ -62,7 +62,7 @@ static uint8_t gOrigInvincible[8];
 static uint8_t gOrigImmune[8];
 static int     gSpeedMul = 1;
 static BOOL    gInvOn    = NO;
-static BOOL    gAutoPatch = NO;   // 诊断版：默认不自动打补丁
+static BOOL    gAutoPatch = YES;  // 写数据槽是安全的，恢复自动
 static BOOL    gPatched   = NO;
 static void    try_patch(void);   // 前置声明
 static __weak UIWindow *gHostWin = nil;
@@ -133,138 +133,30 @@ static uintptr_t find_unityframework(void) {
     return 0;
 }
 
-// ---------------------------------------------------------------- 伤害 cave
-// stp/ bl CalculateDamage / movz-movk x0=raw / orr x1 |= 0x10000 / ldp / ret
-static void install_damage(uint64_t raw) {
-    if (!gBase) { acegm_log(@"跳过 install_damage: 基址未就绪"); return; }
-    uintptr_t cave = gBase + OFF_CAVE_DMG;
-    uint32_t code[12];
-    int n = 0;
-    code[n++] = 0xA9BF7BFDu;                                  // stp x29,x30,[sp,#-16]!
-    code[n++] = enc_bl(cave + 4, gBase + OFF_CALCDAMAGE);      // bl CalculateDamage
-    code[n++] = enc_movz(0, (uint32_t)(raw & 0xFFFF), 0);
-    for (int sh = 16; sh <= 48; sh += 16) {
-        uint32_t part = (uint32_t)((raw >> sh) & 0xFFFF);
-        if (part) code[n++] = enc_movk(0, part, sh);
-    }
-    code[n++] = 0xD2A00029u;                                  // movz x9,#1,lsl#16
-    code[n++] = 0xAA090021u;                                  // orr x1,x1,x9  (秒杀位)
-    code[n++] = 0xA8C17BFDu;                                  // ldp x29,x30,[sp],#16
-    code[n++] = 0xD65F03C0u;                                  // ret
-    patch_bytes(cave, code, (size_t)n * 4);
-    uint32_t bl = enc_bl(gBase + OFF_CALLSITE, cave);
-    patch_bytes(gBase + OFF_CALLSITE, &bl, 4);
-    NSLog(@"[AceGM] 伤害已装: %llu (raw 0x%llx)", raw >> 16, raw);
+// ---------------------------------------------------------------- 数值槽
+// 补丁已静态写进 IPA：cave 从 __DATA 段尾 bss padding 里读数值。
+// dylib 只写这块可写内存，完全不碰代码页，绕开 codesign 校验。
+// 槽布局: +0x00 伤害raw(FP16.16)  +0x08 血量raw  +0x10 攻速倍率
+static const uintptr_t OFF_SLOT = 0xbcd7000;
+
+static void write_slot(int idx, uint64_t v) {
+    if (!gBase) { acegm_log(@"槽写入跳过: 基址未就绪"); return; }
+    volatile uint64_t *p = (volatile uint64_t *)(gBase + OFF_SLOT + (uintptr_t)idx * 8);
+    *p = v;
+    acegm_log(@"槽[%d] = %llu", idx, v);
 }
 
-static void uninstall_damage(void) {
-    patch_bytes(gBase + OFF_CALLSITE, gOrigCallsite, 4);
-}
+static void install_damage(uint64_t raw) { write_slot(0, raw); }
+static void uninstall_damage(void)       { write_slot(0, 0); }
+static void install_hp(uint64_t raw)     { write_slot(1, raw); }
+static void uninstall_hp(void)           { write_slot(1, 0); }
+static void install_speed(int mul)       { gSpeedMul = mul; write_slot(2, (uint64_t)(mul > 1 ? mul : 0)); }
+static void uninstall_speed(void)        { gSpeedMul = 1; write_slot(2, 0); }
 
-// ---------------------------------------------------------------- 免伤 cave
-static void install_hp(uint64_t raw) {
-    if (!gBase) { acegm_log(@"跳过 install_hp: 基址未就绪"); return; }
-    uintptr_t cave = gBase + OFF_CAVE_HP;
-    uint32_t code[16];
-    int n = 0;
-    code[n++] = enc_movz(1, (uint32_t)(raw & 0xFFFF), 0);
-    for (int sh = 16; sh <= 48; sh += 16) {
-        uint32_t part = (uint32_t)((raw >> sh) & 0xFFFF);
-        if (part) code[n++] = enc_movk(1, part, sh);
-    }
-    code[n++] = 0xA9BC5FF8u;  // stp x24,x23,[sp],#-64
-    code[n++] = 0xA90157F6u;  // stp x22,x21,[sp,#16]
-    code[n++] = 0xA9024FF4u;  // stp x20,x19,[sp,#32]
-    code[n++] = 0xA9037BFDu;  // stp x29,x30,[sp,#48]
-    code[n++] = 0x9100C3FDu;  // add x29,sp,#0x30
-    code[n++] = 0xAA0103F4u;  // mov x20,x1
-    int bidx = n;                                     // 先定下标，避免 n++ 求值顺序问题
-    code[n++] = enc_b(cave + (uintptr_t)bidx * 4, gBase + OFF_SETHP + 0x18); // b entry+0x18
-    patch_bytes(cave, code, (size_t)n * 4);
-    uint32_t b = enc_b(gBase + OFF_SETHP, cave);
-    patch_bytes(gBase + OFF_SETHP, &b, 4);
-    NSLog(@"[AceGM] 血量锁已装: %llu", raw >> 16);
-}
-
-static void uninstall_hp(void) {
-    patch_bytes(gBase + OFF_SETHP, gOrigSetHp, 4);
-}
-
-// ---------------------------------------------------------------- 解锁
-typedef struct { uintptr_t off; uint32_t words[2]; } UnlockPatch;
-
-static void apply_unlocks(BOOL on) {
-    if (!gBase) { acegm_log(@"跳过 apply_unlocks: 基址未就绪"); return; }
-    static const UnlockPatch tbl[] = {
-        { OFF_IS_PILOT_UNLOCK, { 0x52800020u, 0xD65F03C0u } },  // mov w0,#1 ; ret
-        { OFF_IS_SKIN_ACTIVE,  { 0x52800020u, 0xD65F03C0u } },
-        { OFF_SKIN_STAR,       { 0x528000A0u, 0xD65F03C0u } },  // mov w0,#5 ; ret
-        { OFF_IS_WEAPON,       { 0x52800020u, 0xD65F03C0u } },
-        { OFF_IS_EXPLODE_OFF,  { 0x52800000u, 0xD65F03C0u } },  // mov w0,#0 ; ret
-    };
-    for (int i = 0; i < 5; i++) {
-        uintptr_t a = gBase + tbl[i].off;
-        if (on) patch_bytes(a, tbl[i].words, 8);
-        else    patch_bytes(a, gOrigUnlocks[i], 8);
-    }
-    NSLog(@"[AceGM] 解锁 %@", on ? @"开" : @"关");
-}
-
-// ---------------------------------------------------------------- 错误码放行
-// 0x7c8bdf4: cbz w1, <失败分支>  ->  nop（失败也走成功路径）
-static void apply_error_pass(BOOL on) {
-    if (!gBase) { acegm_log(@"跳过 apply_error_pass: 基址未就绪"); return; }
-    uintptr_t a = gBase + OFF_ERR_CBZ;
-    if (on) {
-        uint32_t nop = 0xD503201Fu;
-        patch_bytes(a, &nop, 4);
-    } else {
-        patch_bytes(a, gOrigErrCbz, 4);
-    }
-    NSLog(@"[AceGM] 错误码放行 %@", on ? @"开" : @"关");
-}
-
-// ---------------------------------------------------------------- 攻速倍率
-// GetAttackSpeed 尾部 0x6a7c1c0 是 and x0,x0,x0,asr#63（自赋值，等价 mov），
-// 覆盖成 b cave，cave 里先乘倍率再把原函数剩下的恢复指令原样跑完。
-// 返回值是 FP16.16 定点，乘整数倍率不改变标度。
-static void install_speed(int mul) {
-    if (!gBase) { acegm_log(@"跳过 install_speed: 基址未就绪"); return; }
-    if (mul < 1) mul = 1;
-    uintptr_t cave = gBase + OFF_CAVE_RATE;
-    uint32_t code[9];
-    code[0] = enc_movz(9, (uint32_t)mul, 0);   // movz x9,#mul
-    code[1] = 0x9B097C00u;                     // mul  x0,x0,x9
-    code[2] = 0x8AA0FC00u;                     // bic  x0,x0,x0,asr#63  ← 原指令 max(x0,0)，必须保留
-    code[3] = 0xA9447BFDu;                     // ldp  x29,x30,[sp,#64]
-    code[4] = 0xA9434FF4u;                     // ldp  x20,x19,[sp,#48]
-    code[5] = 0xA94257F6u;                     // ldp  x22,x21,[sp,#32]
-    code[6] = 0xA9415FF8u;                     // ldp  x24,x23,[sp,#16]
-    code[7] = 0x910143FFu;                     // add  sp,sp,#0x50
-    code[8] = 0xD65F03C0u;                     // ret
-    patch_bytes(cave, code, 36);
-    uint32_t b = enc_b(gBase + OFF_RATE_SITE, cave);
-    patch_bytes(gBase + OFF_RATE_SITE, &b, 4);
-    gSpeedMul = mul;
-    acegm_log(@"攻速倍率 = %dx", mul);
-}
-
-static void uninstall_speed(void) {
-    if (!gBase) return;
-    patch_bytes(gBase + OFF_RATE_SITE, gOrigRate, 4);
-    acegm_log(@"攻速倍率已还原");
-}
-
-// ---------------------------------------------------------------- 绝对无敌
-// get_IsInvincible / get_IsImmuneDamage 直接返回 true，连伤害判定都跳过
-static void apply_invincible(BOOL on) {
-    if (!gBase) { acegm_log(@"跳过 apply_invincible: 基址未就绪"); return; }
-    static const uint32_t yes[2] = { 0x52800020u, 0xD65F03C0u };  // mov w0,#1 ; ret
-    patch_bytes(gBase + OFF_IS_INVINCIBLE, on ? yes : gOrigInvincible, 8);
-    patch_bytes(gBase + OFF_IS_IMMUNE,     on ? yes : gOrigImmune,     8);
-    gInvOn = on;
-    acegm_log(@"绝对无敌 %@", on ? @"开" : @"关");
-}
+// 解锁 / 错误放行 / 绝对无敌 都是静态包里的固定补丁，这里只回报状态
+static void apply_unlocks(BOOL on)    { acegm_log(@"全解锁: 静态永久开启 (%d)", on); }
+static void apply_error_pass(BOOL on) { acegm_log(@"错误放行: 本版未静态打进 (%d)", on); }
+static void apply_invincible(BOOL on) { acegm_log(@"绝对无敌: 本版未静态打进 (%d)", on); }
 
 // ---------------------------------------------------------------- 设置记忆
 static void load_prefs(void) {
@@ -323,16 +215,13 @@ static UIButton   *gFab   = nil;
         self.dmgLabel.font = [UIFont systemFontOfSize:12];
         [self addSubview:self.dmgLabel];
 
-        [self addButton:@"安装补丁（手动）" y:56  action:@selector(actPatch)];
-        [self addButton:@"设置伤害"       y:92  action:@selector(actDamage)];
-        [self addButton:[self speedTitle]  y:128 action:@selector(actSpeed)];
-        [self addButton:gHpOn     ? @"免伤: 开"     : @"免伤: 关"     y:164 action:@selector(actHp)];
-        [self addButton:gInvOn    ? @"绝对无敌: 开" : @"绝对无敌: 关" y:200 action:@selector(actInv)];
-        [self addButton:gUnlockOn ? @"全解锁: 开"   : @"全解锁: 关"   y:236 action:@selector(actUnlock)];
-        [self addButton:gErrPassOn? @"错误放行: 开" : @"错误放行: 关" y:272 action:@selector(actErr)];
-        [self addButton:@"重装全部补丁"   y:308 action:@selector(actReinstall)];
+        [self addButton:@"设置伤害"      y:56  action:@selector(actDamage)];
+        [self addButton:[self speedTitle] y:92  action:@selector(actSpeed)];
+        [self addButton:gHpOn ? @"免伤: 开" : @"免伤: 关" y:128 action:@selector(actHp)];
+        [self addButton:@"全解锁: 永久开" y:164 action:@selector(actUnlock)];
+        [self addButton:@"重新写入数值"   y:200 action:@selector(actReinstall)];
 
-        self.status = [[UILabel alloc] initWithFrame:CGRectMake(12, 346, 216, 18)];
+        self.status = [[UILabel alloc] initWithFrame:CGRectMake(12, 238, 216, 18)];
         self.status.text = gBase ? @"就绪" : @"补丁未装（等基址）";
         self.status.textColor = [UIColor colorWithWhite:0.75 alpha:1];
         self.status.font = [UIFont systemFontOfSize:11];
@@ -415,7 +304,7 @@ static UIButton   *gFab   = nil;
     else if (gSpeedMul == 5) next = 10;
     else next = 1;
     if (next == 1) uninstall_speed(); else install_speed(next);
-    [[self buttonAtY:128] setTitle:[self speedTitle] forState:UIControlStateNormal];
+    [[self buttonAtY:92] setTitle:[self speedTitle] forState:UIControlStateNormal];
     save_prefs();
 }
 
@@ -428,13 +317,12 @@ static UIButton   *gFab   = nil;
 - (void)actHp {
     gHpOn = !gHpOn;
     if (gHpOn) install_hp(gHpRaw); else uninstall_hp();
-    [[self buttonAtY:164] setTitle:gHpOn ? @"免伤: 开" : @"免伤: 关" forState:UIControlStateNormal];
+    [[self buttonAtY:128] setTitle:gHpOn ? @"免伤: 开" : @"免伤: 关" forState:UIControlStateNormal];
     save_prefs();
 }
 
 - (void)actUnlock {
-    gUnlockOn = !gUnlockOn;
-    apply_unlocks(gUnlockOn);
+    self.status.text = @"全解锁是静态补丁，永久生效";
     [[self buttonAtY:236] setTitle:gUnlockOn ? @"全解锁: 开" : @"全解锁: 关" forState:UIControlStateNormal];
     save_prefs();
 }
@@ -533,7 +421,7 @@ static UIWindow *find_game_window(void) {
     if (!gHost) return;
     if (!gPanel) {
         CGSize s = gHost.bounds.size;
-        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.14, 240, 372)];
+        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.20, 240, 264)];
         [gHost addSubview:gPanel];
         gPanel.hidden = NO;
         acegm_log(@"面板已打开");
@@ -664,7 +552,7 @@ static void try_patch(void) {
 // ---------------------------------------------------------------- 入口
 __attribute__((constructor))
 static void acegm_init(void) {
-    acegm_log(@"================ AceGM dylib loaded v6 ================");
+    acegm_log(@"================ AceGM dylib loaded v9 ================");
 
     dispatch_async(dispatch_get_main_queue(), ^{
         load_prefs();
