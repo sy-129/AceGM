@@ -220,18 +220,19 @@ static void *il2_find_image(const char *prefix) {
     return NULL;
 }
 
-static void apply_immune(BOOL on) {
-    if (!gBase) { acegm_log(@"免疫: 基址未就绪"); return; }
-    volatile uint64_t *cnt = (volatile uint64_t *)(gBase + OFF_SLOT + 0x40);
-    if (!on) {
-        *cnt = 0;
-        acegm_log(@"免疫: 关闭（白名单已清空）");
-        return;
-    }
+// ---------------------------------------------------------------- klass 白名单
+// 静态补丁里 6 段 cave 全部走这一份白名单，靠两个计数分别门控：
+//   OFF_SLOT+0x40 → 四个免疫 getter（绝对免伤四合一）
+//   OFF_SLOT+0x48 → get_IsInvincible / get_IsImmuneDamage（无敌，仅自己）
+//   OFF_SLOT+0x80 → klass 指针数组（共用，两种开关写的内容相同）
+// 计数为 0 时 cave 直接走原逻辑 → 关闭状态等于原版，零风险。
+static void write_whitelist(int *outN) {
+    *outN = 0;
+    if (!gBase) return;
     load_il2cpp();
-    if (!p_il2cpp_class_from_name) { acegm_log(@"免疫: 拿不到 il2cpp API"); return; }
+    if (!p_il2cpp_class_from_name) { acegm_log(@"白名单: 拿不到 il2cpp API"); return; }
     void *img = il2_find_image("HotFixBattle");
-    if (!img) { acegm_log(@"免疫: 找不到 HotFixBattle 程序集"); return; }
+    if (!img) { acegm_log(@"白名单: 找不到 HotFixBattle 程序集"); return; }
 
     // 只收录玩家操控的实体类；EntityHeroAI 可能是敌方 AI，故意不放进来
     static const char *kNames[] = { "EntityHero", "EntityHeroNormal" };
@@ -240,12 +241,30 @@ static void apply_immune(BOOL on) {
     for (int i = 0; i < 2; i++) {
         void *k = p_il2cpp_class_from_name(img, "HotFix.BattleLogic", kNames[i]);
         if (k) { wl[n++] = (uint64_t)k; }
-        acegm_log(@"免疫: %s -> %p", kNames[i], k);
+        acegm_log(@"白名单: %s -> %p", kNames[i], k);
     }
     __sync_synchronize();
-    *cnt = (uint64_t)n;
-    acegm_log(@"免疫: 白名单写入 %d 个 klass", n);
+    *outN = n;
 }
+
+static void refresh_switches(void) {
+    if (!gBase) { acegm_log(@"白名单: 基址未就绪"); return; }
+    volatile uint64_t *cImm = (volatile uint64_t *)(gBase + OFF_SLOT + 0x40);
+    volatile uint64_t *cInv = (volatile uint64_t *)(gBase + OFF_SLOT + 0x48);
+    if (!gImmuneOn && !gInvOn) {
+        *cImm = 0; *cInv = 0;
+        acegm_log(@"白名单: 两组都关，走原版逻辑");
+        return;
+    }
+    int n = 0;
+    write_whitelist(&n);
+    __sync_synchronize();
+    *cImm = gImmuneOn ? (uint64_t)n : 0;
+    *cInv = gInvOn    ? (uint64_t)n : 0;
+    acegm_log(@"白名单就绪 n=%d 免疫=%d 无敌=%d", n, gImmuneOn ? 1 : 0, gInvOn ? 1 : 0);
+}
+
+static void apply_immune(BOOL on)     { gImmuneOn = on; refresh_switches(); }
 
 // ---- v15: 飞机尺寸（视觉缩放）写槽 idx 6 = OFF_SLOT+0x30
 static void set_scale(double val) {
@@ -285,13 +304,11 @@ static void build_scale_cave(void) {
 }
 
 static void install_scale_hook(void) {
-    if (!gBase || gScalePatched) return;
-    build_scale_cave();
-    uint32_t b = enc_b(gBase + OFF_SCALE_ADR, gBase + OFF_CAVE_SCALE);
-    patch_bytes(gBase + OFF_SCALE_ADR, &b, 4);
-    gScalePatched = YES;
-    acegm_log(@"尺寸 hook 已装: entry=0x%lx cave=0x%lx",
-              (unsigned long)(gBase + OFF_SCALE_ENTRY), (unsigned long)(gBase + OFF_CAVE_SCALE));
+    // 已停用：这里原本要 mprotect(__TEXT)+memcpy 写入机器码，
+    // 未越狱设备上会让代码段签名失效、进程被系统直接终止（已实测）。
+    // 本版所有功能都改成「静态 cave + 只写 __DATA 数据槽」，绝不碰代码页。
+    static BOOL warned = NO;
+    if (!warned) { warned = YES; acegm_log(@"尺寸 hook 已永久停用（运行时改代码页会闪退）"); }
 }
 
 static void uninstall_scale_hook(void) {
@@ -309,42 +326,23 @@ static const uintptr_t kUnlockSites[9] = {
 };
 
 static void apply_unlocks(BOOL on) {
-    if (!gBase) return;
-    static const uint8_t YES8[8] = {0x20,0x00,0x80,0xd2, 0xc0,0x03,0x5f,0xd6}; // mov w0,#1; ret
-    static const uint8_t NO8[8]  = {0x00,0x00,0x80,0xd2, 0xc0,0x03,0x5f,0xd6}; // mov w0,#0; ret
-    for (int i = 0; i < 9; i++) {
-        uintptr_t site = gBase + kUnlockSites[i];
-        if (on) {
-            patch_bytes(site, (i == 8) ? NO8 : YES8, 8);   // 第 9 点=DisableExplosion，要 0
-        } else if (i < 4) {
-            patch_bytes(site, gOrigUnlocks[i], 8);
-        } else if (i == 8) {
-            patch_bytes(site, gOrigUnlocks[4], 8);
-        } else {
-            patch_bytes(site, gOrigUnlocks4[i - 4], 8);
-        }
-    }
-    gUnlocksPatched = on;
-    acegm_log(@"全解锁 = %d（9 点）", on);
+    // 已停用：运行时改代码页 = 签名校验闪退；而且解锁请求服务器会拒，
+    // 只能让界面显示通过，留着只会误导。本版不提供。
+    gUnlockOn = on;
+    acegm_log(@"全解锁已停用（运行时改代码页会闪退，且服务器会拒）");
 }
 
 // ---- v15: 错误静默：回包一律成功 + 详情回调放行
 static void apply_error_pass(BOOL on) {
-    if (!gBase) return;
-    static const uint8_t ZERO8[8] = {0x00,0x00,0x80,0xd2, 0xc0,0x03,0x5f,0xd6}; // mov w0,#0; ret
-    static const uint8_t NOP4[4]  = {0x1f,0x20,0x03,0xd5};
-    if (on) {
-        patch_bytes(gBase + OFF_ERR_CBZ, NOP4, 4);        // cbz w1 → nop
-        patch_bytes(gBase + OFF_RESCODE_GET, ZERO8, 8);   // get_ResCode() → 0
-    } else {
-        patch_bytes(gBase + OFF_ERR_CBZ, gOrigErrCbz, 4);
-        patch_bytes(gBase + OFF_RESCODE_GET, gOrigResCode, 8);
-    }
-    gErrPatched = on;
-    acegm_log(@"错误静默 = %d（ResCode→0 + 回调放行）", on);
+    // 已停用：同样是运行时改代码页（cbz→nop、ResCode→0），会闪退。本版不提供。
+    gErrPassOn = on;
+    acegm_log(@"错误静默已停用（运行时改代码页会闪退）");
 }
 
-static void apply_invincible(BOOL on) { acegm_log(@"绝对无敌: 本版未静态打进 (%d)", on); }
+// 无敌不再是 InitBase 里调 AddAbsoluteInvincibility（那里状态管理器还没建好，会闪退），
+// 改成静态 cave 覆盖 get_IsInvincible / get_IsImmuneDamage，命中白名单就 return 1。
+// dylib 这边只写计数槽，完全不碰代码页。
+static void apply_invincible(BOOL on) { gInvOn = on; refresh_switches(); }
 
 // ---------------------------------------------------------------- 设置记忆
 static void load_prefs(void) {
@@ -513,19 +511,21 @@ static double dmg_to_slider(double v) {
         [self addSubview:self.invSwitch];
 
         UILabel *cdL = [[UILabel alloc] initWithFrame:CGRectMake(16, 200, 150, 30)];
-        cdL.text = @"无 CD（全局）";
+        cdL.text = @"无 CD（已并入攻速）";
         cdL.textColor = [UIColor colorWithWhite:0.92 alpha:1];
         cdL.font = [UIFont systemFontOfSize:13];
         [self addSubview:cdL];
 
         self.cdSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(180, 200, 51, 31)];
         self.cdSwitch.onTintColor = [UIColor colorWithRed:0.2 green:0.75 blue:0.45 alpha:1];
-        self.cdSwitch.on = gCdOn;
-        [self.cdSwitch addTarget:self action:@selector(onCd:) forControlEvents:UIControlEventValueChanged];
+        self.cdSwitch.on = NO;
+        self.cdSwitch.enabled = NO;
+        self.cdSwitch.alpha = 0.35;
         [self addSubview:self.cdSwitch];
 
         // ---- v15: 飞机尺寸（cave 里先判 get_IsHero，只动玩家本体）
         self.scaleLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 238, 228, 20)];
+        self.scaleLabel.text = @"飞机尺寸  已停用（防闪退）";
         self.scaleLabel.textColor = [UIColor colorWithWhite:0.92 alpha:1];
         self.scaleLabel.font = [UIFont systemFontOfSize:13];
         [self addSubview:self.scaleLabel];
@@ -536,31 +536,34 @@ static double dmg_to_slider(double v) {
         self.scaleSlider.minimumTrackTintColor = [UIColor colorWithRed:1 green:0.62 blue:0.20 alpha:1];
         self.scaleSlider.maximumTrackTintColor = [UIColor colorWithWhite:0.3 alpha:1];
         self.scaleSlider.thumbTintColor = [UIColor whiteColor];
-        [self.scaleSlider addTarget:self action:@selector(onScaleSlide:) forControlEvents:UIControlEventValueChanged];
+        self.scaleSlider.enabled = NO;
+        self.scaleSlider.alpha = 0.35;
         [self addSubview:self.scaleSlider];
 
         UILabel *ulL = [[UILabel alloc] initWithFrame:CGRectMake(16, 294, 170, 30)];
-        ulL.text = @"全解锁（飞机/角色）";
+        ulL.text = @"全解锁  已停用（防闪退）";
         ulL.textColor = [UIColor colorWithWhite:0.92 alpha:1];
         ulL.font = [UIFont systemFontOfSize:13];
         [self addSubview:ulL];
 
         self.unlockSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(180, 294, 51, 31)];
         self.unlockSwitch.onTintColor = [UIColor colorWithRed:0.2 green:0.75 blue:0.45 alpha:1];
-        self.unlockSwitch.on = gUnlockOn;
-        [self.unlockSwitch addTarget:self action:@selector(onUnlock:) forControlEvents:UIControlEventValueChanged];
+        self.unlockSwitch.on = NO;
+        self.unlockSwitch.enabled = NO;
+        self.unlockSwitch.alpha = 0.35;
         [self addSubview:self.unlockSwitch];
 
         UILabel *erL = [[UILabel alloc] initWithFrame:CGRectMake(16, 332, 170, 30)];
-        erL.text = @"错误静默（不出未知错误）";
+        erL.text = @"错误静默  已停用（防闪退）";
         erL.textColor = [UIColor colorWithWhite:0.92 alpha:1];
         erL.font = [UIFont systemFontOfSize:13];
         [self addSubview:erL];
 
         self.errSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(180, 332, 51, 31)];
         self.errSwitch.onTintColor = [UIColor colorWithRed:0.92 green:0.16 blue:0.16 alpha:1];
-        self.errSwitch.on = gErrPassOn;
-        [self.errSwitch addTarget:self action:@selector(onErr:) forControlEvents:UIControlEventValueChanged];
+        self.errSwitch.on = NO;
+        self.errSwitch.enabled = NO;
+        self.errSwitch.alpha = 0.35;
         [self addSubview:self.errSwitch];
 
         self.typeLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 372, 228, 32)];
@@ -643,16 +646,13 @@ static double dmg_to_slider(double v) {
     self.spdLabel.text = [NSString stringWithFormat:@"攻速  %dx", gSpeedMul];
     self.dmgSlider.value = (float)dmg_to_slider((double)v);
     self.spdSlider.value = (float)gSpeedMul;
-    if (gScaleVal <= 0.049) {
-        self.scaleLabel.text = @"飞机尺寸  关闭（原始大小）";
-    } else {
-        self.scaleLabel.text = [NSString stringWithFormat:@"飞机尺寸  %.2fx  (FP %u)",
-                                gScaleVal, (uint32_t)(gScaleVal * 65536.0 + 0.5)];
-    }
-    self.scaleSlider.value = (float)(gScaleVal > 0 ? gScaleVal : 1.0);
-    self.unlockSwitch.on = gUnlockOn;
-    self.errSwitch.on = gErrPassOn;
+    self.scaleLabel.text = @"飞机尺寸  已停用（防闪退）";
+    self.scaleSlider.value = 1.0;
+    self.unlockSwitch.on = NO;
+    self.errSwitch.on = NO;
+    self.cdSwitch.on = NO;
     self.immSwitch.on = gImmuneOn;
+    self.invSwitch.on = gInvOn;
 }
 
 - (void)onScaleSlide:(UISlider *)sl {
@@ -775,8 +775,9 @@ static double dmg_to_slider(double v) {
 
 - (void)onInv:(UISwitch *)sw {
     gInvOn = sw.isOn;
-    write_slot(3, gInvOn ? 1 : 0);
-    self.status.text = gInvOn ? @"无敌已开（仅玩家）" : @"无敌已关";
+    if (!gBase) gBase = find_unityframework();
+    apply_invincible(gInvOn);
+    self.status.text = gInvOn ? @"无敌已开（只认自己，敌机原版）" : @"无敌已关";
     save_prefs();
 }
 
@@ -798,8 +799,7 @@ static double dmg_to_slider(double v) {
     if (!gBase) gBase = find_unityframework();
     install_damage(gDamageRaw);
     if (gSpeedMul > 1) install_speed(gSpeedMul);
-    write_slot(2, gCdOn ? 1 : 0);
-    write_slot(3, gInvOn ? 1 : 0);
+    refresh_switches();
     self.status.text = gBase ? @"已重装" : @"基址仍为空";
 }
 @end
@@ -1002,14 +1002,10 @@ static void try_patch(void) {
     if (!gBase) gBase = find_unityframework();
     if (!gBase) return;
     save_originals_once();
+    // 只写 __DATA 数据槽，绝不改代码页
     if (gDamageOn) install_damage(gDamageRaw);
     if (gSpeedMul > 1) install_speed(gSpeedMul);
-    install_scale_hook();
-    if (gScaleVal > 0) set_scale(gScaleVal);
-    if (gInvOn)    apply_invincible(YES);
-    if (gImmuneOn) apply_immune(YES);
-    if (gErrPassOn) apply_error_pass(YES);
-    if (gUnlockOn)  apply_unlocks(YES);
+    refresh_switches();          // 无敌 + 绝对免伤的白名单计数
     gPatched = YES;
     acegm_log(@"补丁全部就绪 base=0x%lx dmg=%llu", (unsigned long)gBase, gDamageRaw >> 16);
 }
