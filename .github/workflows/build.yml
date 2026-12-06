@@ -59,9 +59,9 @@ jobs:
         if: success()
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v10
-          name: AceGM v10
-          body: 弹壳战机 1.6.0 注入式 GM 动态库 v10（arm64）— 撤掉锁血（曾导致敌人无敌）、伤害三档、攻速倍率
+          tag_name: v11
+          name: AceGM v11
+          body: 弹壳战机 1.6.0 注入式 GM 动态库 v11（arm64）— 滑块 UI：伤害对数滑块 1e6~1e10、攻速 1~20x；清理脏设置
           files: AceGM.dylib
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
