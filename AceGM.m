@@ -31,6 +31,10 @@ static const uintptr_t OFF_CAVE_DMG      = 0xa8d1c48;  // 128B 全零，可执�
 static const uintptr_t OFF_CAVE_HP       = 0x8ac760;   // 全零区
 static const uintptr_t OFF_SETHP         = 0x67187b4;  // EntityHero.SetHp
 static const uintptr_t OFF_ERR_CBZ       = 0x7c8bdf4;  // PilotMiddleController 回调 isOk 判定
+static const uintptr_t OFF_RATE_SITE     = 0x6a7c1c0;  // GetAttackSpeed 尾部 and x0,x0,x0,asr#63（等于 mov，可覆盖）
+static const uintptr_t OFF_CAVE_RATE     = 0xa8d1c88;  // 伤害 cave 后 64 字节，实测全零
+static const uintptr_t OFF_IS_INVINCIBLE = 0x6658520;  // EntityCharacter.get_IsInvincible（4 调用点）
+static const uintptr_t OFF_IS_IMMUNE     = 0x663E210;  // EntityCharacter.get_IsImmuneDamage（2 调用点）
 
 static const uintptr_t OFF_IS_PILOT_UNLOCK = 0x75d2a94; // PilotManager.IsPilotUnlocked
 static const uintptr_t OFF_IS_SKIN_ACTIVE  = 0x75dba30; // PlaneSkinDataModule.IsActivateSkin
@@ -52,7 +56,13 @@ static uint8_t gOrigSetHp[4];
 static uint8_t gOrigErrCbz[4];
 static uint8_t gOrigUnlocks[5][8];
 static BOOL    gSaved = NO;
-static UIWindow *gHostWin = nil;
+
+static uint8_t gOrigRate[4];
+static uint8_t gOrigInvincible[8];
+static uint8_t gOrigImmune[8];
+static int     gSpeedMul = 1;
+static BOOL    gInvOn    = NO;
+static __weak UIWindow *gHostWin = nil;
 
 // ---------------------------------------------------------------- 日志
 // 同时写 NSLog 和 Documents/AceGM.log（用户不开 syslog 也能自证加载）
@@ -204,9 +214,75 @@ static void apply_error_pass(BOOL on) {
     NSLog(@"[AceGM] 错误码放行 %@", on ? @"开" : @"关");
 }
 
+// ---------------------------------------------------------------- 攻速倍率
+// GetAttackSpeed 尾部 0x6a7c1c0 是 and x0,x0,x0,asr#63（自赋值，等价 mov），
+// 覆盖成 b cave，cave 里先乘倍率再把原函数剩下的恢复指令原样跑完。
+// 返回值是 FP16.16 定点，乘整数倍率不改变标度。
+static void install_speed(int mul) {
+    if (!gBase) { acegm_log(@"跳过 install_speed: 基址未就绪"); return; }
+    if (mul < 1) mul = 1;
+    uintptr_t cave = gBase + OFF_CAVE_RATE;
+    uint32_t code[8];
+    code[0] = enc_movz(9, (uint32_t)mul, 0);   // movz x9,#mul
+    code[1] = 0x9B097C00u;                     // mul  x0,x0,x9
+    code[2] = 0xA9447BFDu;                     // ldp  x29,x30,[sp,#64]
+    code[3] = 0xA9434FF4u;                     // ldp  x20,x19,[sp,#48]
+    code[4] = 0xA94257F6u;                     // ldp  x22,x21,[sp,#32]
+    code[5] = 0xA9415FF8u;                     // ldp  x24,x23,[sp,#16]
+    code[6] = 0x910143FFu;                     // add  sp,sp,#0x50
+    code[7] = 0xD65F03C0u;                     // ret
+    patch_bytes(cave, code, 32);
+    uint32_t b = enc_b(gBase + OFF_RATE_SITE, cave);
+    patch_bytes(gBase + OFF_RATE_SITE, &b, 4);
+    gSpeedMul = mul;
+    acegm_log(@"攻速倍率 = %dx", mul);
+}
+
+static void uninstall_speed(void) {
+    if (!gBase) return;
+    patch_bytes(gBase + OFF_RATE_SITE, gOrigRate, 4);
+    acegm_log(@"攻速倍率已还原");
+}
+
+// ---------------------------------------------------------------- 绝对无敌
+// get_IsInvincible / get_IsImmuneDamage 直接返回 true，连伤害判定都跳过
+static void apply_invincible(BOOL on) {
+    if (!gBase) { acegm_log(@"跳过 apply_invincible: 基址未就绪"); return; }
+    static const uint32_t yes[2] = { 0x52800020u, 0xD65F03C0u };  // mov w0,#1 ; ret
+    patch_bytes(gBase + OFF_IS_INVINCIBLE, on ? yes : gOrigInvincible, 8);
+    patch_bytes(gBase + OFF_IS_IMMUNE,     on ? yes : gOrigImmune,     8);
+    gInvOn = on;
+    acegm_log(@"绝对无敌 %@", on ? @"开" : @"关");
+}
+
+// ---------------------------------------------------------------- 设置记忆
+static void load_prefs(void) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    if ([u objectForKey:@"nl_dmg"])    gDamageRaw = (uint64_t)[u integerForKey:@"nl_dmg"] << 16;
+    if ([u objectForKey:@"nl_speed"])  gSpeedMul  = (int)[u integerForKey:@"nl_speed"];
+    if ([u objectForKey:@"nl_hp"])     gHpOn      = [u boolForKey:@"nl_hp"];
+    if ([u objectForKey:@"nl_inv"])    gInvOn     = [u boolForKey:@"nl_inv"];
+    if ([u objectForKey:@"nl_unlock"]) gUnlockOn  = [u boolForKey:@"nl_unlock"];
+    if ([u objectForKey:@"nl_err"])    gErrPassOn = [u boolForKey:@"nl_err"];
+    if (gSpeedMul < 1) gSpeedMul = 1;
+    acegm_log(@"读设置: 伤害=%llu 攻速=%dx 免伤=%d 无敌=%d 解锁=%d 放行=%d",
+              gDamageRaw >> 16, gSpeedMul, gHpOn, gInvOn, gUnlockOn, gErrPassOn);
+}
+
+static void save_prefs(void) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    [u setInteger:(NSInteger)(gDamageRaw >> 16) forKey:@"nl_dmg"];
+    [u setInteger:gSpeedMul  forKey:@"nl_speed"];
+    [u setBool:gHpOn         forKey:@"nl_hp"];
+    [u setBool:gInvOn        forKey:@"nl_inv"];
+    [u setBool:gUnlockOn     forKey:@"nl_unlock"];
+    [u setBool:gErrPassOn    forKey:@"nl_err"];
+    [u synchronize];
+}
+
 // ---------------------------------------------------------------- GM 面板
 @class AceGMPanel;
-static UIView     *gHost  = nil;   // 面板/球的宿主（独立浮窗的 root view）
+static __weak UIView     *gHost  = nil;   // 面板/球的宿主（独立浮窗的 root view）
 static AceGMPanel *gPanel = nil;
 static UIButton   *gFab   = nil;
 
@@ -237,12 +313,14 @@ static UIButton   *gFab   = nil;
         [self addSubview:self.dmgLabel];
 
         [self addButton:@"设置伤害"       y:56  action:@selector(actDamage)];
-        [self addButton:gHpOn     ? @"免伤: 开"     : @"免伤: 关"     y:92  action:@selector(actHp)];
-        [self addButton:gUnlockOn ? @"全解锁: 开"   : @"全解锁: 关"   y:128 action:@selector(actUnlock)];
-        [self addButton:gErrPassOn? @"错误放行: 开" : @"错误放行: 关" y:164 action:@selector(actErr)];
-        [self addButton:@"重装全部补丁"   y:200 action:@selector(actReinstall)];
+        [self addButton:[self speedTitle]  y:92  action:@selector(actSpeed)];
+        [self addButton:gHpOn     ? @"免伤: 开"     : @"免伤: 关"     y:128 action:@selector(actHp)];
+        [self addButton:gInvOn    ? @"绝对无敌: 开" : @"绝对无敌: 关" y:164 action:@selector(actInv)];
+        [self addButton:gUnlockOn ? @"全解锁: 开"   : @"全解锁: 关"   y:200 action:@selector(actUnlock)];
+        [self addButton:gErrPassOn? @"错误放行: 开" : @"错误放行: 关" y:236 action:@selector(actErr)];
+        [self addButton:@"重装全部补丁"   y:272 action:@selector(actReinstall)];
 
-        self.status = [[UILabel alloc] initWithFrame:CGRectMake(12, 238, 216, 18)];
+        self.status = [[UILabel alloc] initWithFrame:CGRectMake(12, 310, 216, 18)];
         self.status.text = gBase ? @"就绪" : @"补丁未装（等基址）";
         self.status.textColor = [UIColor colorWithWhite:0.75 alpha:1];
         self.status.font = [UIFont systemFontOfSize:11];
@@ -301,27 +379,52 @@ static UIButton   *gFab   = nil;
         install_damage(gDamageRaw);
         wk.dmgLabel.text = [NSString stringWithFormat:@"当前伤害 %llu", v];
         wk.status.text = [NSString stringWithFormat:@"伤害已应用 = %llu", v];
+        save_prefs();
     }]];
     UIViewController *vc = gHostWin.rootViewController;
     if (vc) [vc presentViewController:ac animated:YES completion:nil];
 }
 
+- (NSString *)speedTitle {
+    return [NSString stringWithFormat:@"攻速: %dx", gSpeedMul];
+}
+
+- (void)actSpeed {
+    int next = 1;
+    if (gSpeedMul == 1) next = 2;
+    else if (gSpeedMul == 2) next = 5;
+    else if (gSpeedMul == 5) next = 10;
+    else next = 1;
+    if (next == 1) uninstall_speed(); else install_speed(next);
+    [[self buttonAtY:92] setTitle:[self speedTitle] forState:UIControlStateNormal];
+    save_prefs();
+}
+
+- (void)actInv {
+    apply_invincible(!gInvOn);
+    [[self buttonAtY:164] setTitle:gInvOn ? @"绝对无敌: 开" : @"绝对无敌: 关" forState:UIControlStateNormal];
+    save_prefs();
+}
+
 - (void)actHp {
     gHpOn = !gHpOn;
     if (gHpOn) install_hp(gHpRaw); else uninstall_hp();
-    [[self buttonAtY:92] setTitle:gHpOn ? @"免伤: 开" : @"免伤: 关" forState:UIControlStateNormal];
+    [[self buttonAtY:128] setTitle:gHpOn ? @"免伤: 开" : @"免伤: 关" forState:UIControlStateNormal];
+    save_prefs();
 }
 
 - (void)actUnlock {
     gUnlockOn = !gUnlockOn;
     apply_unlocks(gUnlockOn);
-    [[self buttonAtY:128] setTitle:gUnlockOn ? @"全解锁: 开" : @"全解锁: 关" forState:UIControlStateNormal];
+    [[self buttonAtY:200] setTitle:gUnlockOn ? @"全解锁: 开" : @"全解锁: 关" forState:UIControlStateNormal];
+    save_prefs();
 }
 
 - (void)actErr {
     gErrPassOn = !gErrPassOn;
     apply_error_pass(gErrPassOn);
-    [[self buttonAtY:164] setTitle:gErrPassOn ? @"错误放行: 开" : @"错误放行: 关" forState:UIControlStateNormal];
+    [[self buttonAtY:236] setTitle:gErrPassOn ? @"错误放行: 开" : @"错误放行: 关" forState:UIControlStateNormal];
+    save_prefs();
 }
 
 - (void)actReinstall {
@@ -330,6 +433,8 @@ static UIButton   *gFab   = nil;
     if (gHpOn) install_hp(gHpRaw);
     if (gUnlockOn) apply_unlocks(YES);
     if (gErrPassOn) apply_error_pass(YES);
+    if (gInvOn) apply_invincible(YES);
+    if (gSpeedMul > 1) install_speed(gSpeedMul);
     self.status.text = gBase ? @"已重装" : @"基址仍为空";
 }
 @end
@@ -409,7 +514,7 @@ static UIWindow *find_game_window(void) {
     if (!gHost) return;
     if (!gPanel) {
         CGSize s = gHost.bounds.size;
-        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.22, 240, 266)];
+        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.18, 240, 336)];
         [gHost addSubview:gPanel];
         gPanel.hidden = NO;
         acegm_log(@"面板已打开");
@@ -466,9 +571,11 @@ static BOOL ensure_ui(void) {
         UIImage *icon = make_avatar_icon(156);
         if (icon) {
             [gFab setImage:icon forState:UIControlStateNormal];
-            gFab.backgroundColor = [UIColor clearColor];
-            gFab.layer.borderWidth = 0;
-            gFab.layer.cornerRadius = 0;
+            gFab.backgroundColor = [UIColor colorWithRed:0.92 green:0.16 blue:0.16 alpha:1.0];
+            gFab.clipsToBounds = YES;
+            gFab.layer.borderWidth = 2;
+            gFab.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.65].CGColor;
+            gFab.layer.cornerRadius = 26;
         } else {
             [gFab setTitle:@"龙" forState:UIControlStateNormal];
             [gFab setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
@@ -493,6 +600,9 @@ static void save_originals_once(void) {
     read_bytes(gBase + OFF_CALLSITE, gOrigCallsite, 4);
     read_bytes(gBase + OFF_SETHP,    gOrigSetHp, 4);
     read_bytes(gBase + OFF_ERR_CBZ,  gOrigErrCbz, 4);
+    read_bytes(gBase + OFF_RATE_SITE, gOrigRate, 4);
+    read_bytes(gBase + OFF_IS_INVINCIBLE, gOrigInvincible, 8);
+    read_bytes(gBase + OFF_IS_IMMUNE, gOrigImmune, 8);
     uintptr_t unl[5] = { OFF_IS_PILOT_UNLOCK, OFF_IS_SKIN_ACTIVE, OFF_SKIN_STAR,
                          OFF_IS_WEAPON, OFF_IS_EXPLODE_OFF };
     for (int i = 0; i < 5; i++) read_bytes(gBase + unl[i], gOrigUnlocks[i], 8);
@@ -508,6 +618,8 @@ static void try_patch(void) {
     save_originals_once();
     if (gDamageOn) install_damage(gDamageRaw);
     if (gHpOn)     install_hp(gHpRaw);
+    if (gSpeedMul > 1) install_speed(gSpeedMul);
+    if (gInvOn)    apply_invincible(YES);
     if (gErrPassOn) apply_error_pass(YES);
     if (gUnlockOn)  apply_unlocks(YES);
     gPatched = YES;
@@ -517,9 +629,10 @@ static void try_patch(void) {
 // ---------------------------------------------------------------- 入口
 __attribute__((constructor))
 static void acegm_init(void) {
-    acegm_log(@"================ AceGM dylib loaded v2 ================");
+    acegm_log(@"================ AceGM dylib loaded v6 ================");
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        load_prefs();
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                           object:nil
                                                            queue:[NSOperationQueue mainQueue]
