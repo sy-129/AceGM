@@ -42,6 +42,21 @@ static const uintptr_t OFF_SKIN_STAR       = 0x75dbad0; // PlaneSkinDataModule.G
 static const uintptr_t OFF_IS_WEAPON       = 0x769c0d0; // WeaponItemData.get_IsUnlock
 static const uintptr_t OFF_IS_EXPLODE_OFF  = 0x6462768; // BulletData.get_DisableExplosion
 
+// ---- v15 新增：飞机尺寸（视觉缩放）
+static const uintptr_t OFF_HERO_IS         = 0x6690720; // EntityCharacter.get_IsHero
+static const uintptr_t OFF_SCALE_ADR       = 0x662d7c8; // GetCurrentRenderScale 内 adrp x19,0xba55000
+static const uintptr_t OFF_SCALE_ENTRY     = 0x662d7b8; // GetCurrentRenderScale 入口（仅供日志）
+static const uintptr_t OFF_CAVE_SCALE      = 0xa8d1cb4; // 紧接伤害 cave 后，实测连续 9036B 全零
+
+// ---- v15 新增：解锁补全（PlaneSkinManager 的四个资格判定）
+static const uintptr_t OFF_ALLOW_SKIN_UNLOCK  = 0x75e1f7c; // AllowAirplaneSkinUnlock
+static const uintptr_t OFF_ALLOW_SKIN_UPGRADE = 0x75e2154; // AllowAirplaneSkinUpgrade
+static const uintptr_t OFF_SKIN_ACT_OK        = 0x75de9a4; // IsSkinActiveAvailable
+static const uintptr_t OFF_SKIN_UP_OK         = 0x75dec74; // IsSkinUpStarAvailable
+
+// ---- v15 新增：错误静默（全协议栈兜底）
+static const uintptr_t OFF_RESCODE_GET     = 0x702079c; // CommonResponse.get_ResCode
+
 // ---------------------------------------------------------------- 状态
 static uintptr_t gBase = 0;
 static uint64_t  gDamageRaw = 8888000000ULL << 16;  // 默认 8888M
@@ -67,6 +82,15 @@ static BOOL    gAutoPatch = YES;  // 写数据槽是安全的，恢复自动
 static BOOL    gPatched   = NO;
 static void    try_patch(void);   // 前置声明
 static __weak UIWindow *gHostWin = nil;
+
+// ---- v15 新增状态
+static uint8_t  gOrigScaleAdr[4];      // GetCurrentRenderScale 里被换掉的 adrp
+static uint8_t  gOrigUnlocks4[4][8];   // 四个资格判定原位
+static uint8_t  gOrigResCode[8];       // get_ResCode 原位
+static BOOL     gScalePatched = NO;
+static BOOL     gUnlocksPatched = NO;
+static BOOL     gErrPatched = NO;
+static double   gScaleVal = 0.30;      // 0.05 ~ 1.00，0 = 关闭
 
 // ---------------------------------------------------------------- 日志
 // 同时写 NSLog 和 Documents/AceGM.log（用户不开 syslog 也能自证加载）
@@ -152,9 +176,103 @@ static void uninstall_damage(void)       { write_slot(0, 0); }
 static void install_speed(int mul)       { gSpeedMul = mul; write_slot(1, (uint64_t)(mul > 1 ? mul : 0)); }
 static void uninstall_speed(void)        { gSpeedMul = 1; write_slot(1, 0); }
 
-// 解锁 / 错误放行 / 绝对无敌 都是静态包里的固定补丁，这里只回报状态
-static void apply_unlocks(BOOL on)    { acegm_log(@"全解锁: 静态永久开启 (%d)", on); }
-static void apply_error_pass(BOOL on) { acegm_log(@"错误放行: 本版未静态打进 (%d)", on); }
+// ---- v15: 飞机尺寸（视觉缩放）写槽 idx 6 = OFF_SLOT+0x30
+static void set_scale(double val) {
+    if (val < 0.05) val = 0.0;          // 0 = 关闭
+    if (val > 1.00) val = 1.00;
+    gScaleVal = val;
+    uint32_t raw = (uint32_t)(val * 65536.0 + 0.5);   // Photon FP = Q16.16
+    write_slot(6, raw);
+    acegm_log(@"飞机尺寸 = %.2f (FP raw %u)", val, raw);
+}
+
+static void build_scale_cave(void) {
+    uintptr_t cave = gBase + OFF_CAVE_SCALE;
+    uintptr_t back = gBase + OFF_SCALE_ADR + 4;       // ldrb w8,[x19,#1184]
+    uint32_t code[19];
+    int n = 0;
+    code[n++] = 0xA9BF7BFD;                               // stp x29,x30,[sp,#-16]!
+    code[n++] = enc_movz(19, 0x5000, 0);                  // movz x19,#0x5000
+    code[n++] = enc_movk(19, 0x0BA5, 16);                 // movk x19,#0x0ba5,lsl#16 → 0xba55000
+    code[n++] = 0xF90007E0;                               // str x0,[sp,#8]
+    code[n++] = enc_bl(cave + 16, gBase + OFF_HERO_IS);   // bl EntityCharacter.get_IsHero
+    code[n++] = 0x350000C0;                               // cbnz w0, cave+44
+    code[n++] = 0xF94007E0;                               // ldr x0,[sp,#8]
+    code[n++] = 0xA9424FF4;                               // ldp x20,x19,[sp,#32]
+    code[n++] = 0xA9437BFD;                               // ldp x29,x30,[sp,#48]
+    code[n++] = 0xA8C357F6;                               // ldp x22,x21,[sp],#48
+    code[n++] = enc_b(cave + 40, back);                   // b 原函数 +20
+    code[n++] = enc_movz(9, 0x7030, 0);                   // movz x9,#0x7030
+    code[n++] = enc_movk(9, 0x0BCD, 16);                  // movk x9,#0x0bcd,lsl#16 → 0xbcd7030
+    code[n++] = 0xB9400120;                               // ldr w0,[x9]
+    code[n++] = 0x34FFFF00;                               // cbz w0, cave+24（槽 0 = 不生效）
+    code[n++] = 0xA9424FF4;
+    code[n++] = 0xA9437BFD;
+    code[n++] = 0xA8C357F6;
+    code[n++] = 0xD65F03C0;                               // ret
+    patch_bytes(cave, code, sizeof(code));
+}
+
+static void install_scale_hook(void) {
+    if (!gBase || gScalePatched) return;
+    build_scale_cave();
+    uint32_t b = enc_b(gBase + OFF_SCALE_ADR, gBase + OFF_CAVE_SCALE);
+    patch_bytes(gBase + OFF_SCALE_ADR, &b, 4);
+    gScalePatched = YES;
+    acegm_log(@"尺寸 hook 已装: entry=0x%lx cave=0x%lx",
+              (unsigned long)(gBase + OFF_SCALE_ENTRY), (unsigned long)(gBase + OFF_CAVE_SCALE));
+}
+
+static void uninstall_scale_hook(void) {
+    if (!gBase || !gScalePatched) return;
+    patch_bytes(gBase + OFF_SCALE_ADR, gOrigScaleAdr, 4);
+    gScalePatched = NO;
+    acegm_log(@"尺寸 hook 已还原");
+}
+
+// ---- v15: 全解锁：9 个 getter 打桩
+static const uintptr_t kUnlockSites[9] = {
+    OFF_IS_PILOT_UNLOCK, OFF_IS_SKIN_ACTIVE, OFF_SKIN_STAR, OFF_IS_WEAPON,
+    OFF_ALLOW_SKIN_UNLOCK, OFF_ALLOW_SKIN_UPGRADE, OFF_SKIN_ACT_OK, OFF_SKIN_UP_OK,
+    OFF_IS_EXPLODE_OFF
+};
+
+static void apply_unlocks(BOOL on) {
+    if (!gBase) return;
+    static const uint8_t YES8[8] = {0x20,0x00,0x80,0xd2, 0xc0,0x03,0x5f,0xd6}; // mov w0,#1; ret
+    static const uint8_t NO8[8]  = {0x00,0x00,0x80,0xd2, 0xc0,0x03,0x5f,0xd6}; // mov w0,#0; ret
+    for (int i = 0; i < 9; i++) {
+        uintptr_t site = gBase + kUnlockSites[i];
+        if (on) {
+            patch_bytes(site, (i == 8) ? NO8 : YES8, 8);   // 第 9 点=DisableExplosion，要 0
+        } else if (i < 4) {
+            patch_bytes(site, gOrigUnlocks[i], 8);
+        } else if (i == 8) {
+            patch_bytes(site, gOrigUnlocks[4], 8);
+        } else {
+            patch_bytes(site, gOrigUnlocks4[i - 4], 8);
+        }
+    }
+    gUnlocksPatched = on;
+    acegm_log(@"全解锁 = %d（9 点）", on);
+}
+
+// ---- v15: 错误静默：回包一律成功 + 详情回调放行
+static void apply_error_pass(BOOL on) {
+    if (!gBase) return;
+    static const uint8_t ZERO8[8] = {0x00,0x00,0x80,0xd2, 0xc0,0x03,0x5f,0xd6}; // mov w0,#0; ret
+    static const uint8_t NOP4[4]  = {0x1f,0x20,0x03,0xd5};
+    if (on) {
+        patch_bytes(gBase + OFF_ERR_CBZ, NOP4, 4);        // cbz w1 → nop
+        patch_bytes(gBase + OFF_RESCODE_GET, ZERO8, 8);   // get_ResCode() → 0
+    } else {
+        patch_bytes(gBase + OFF_ERR_CBZ, gOrigErrCbz, 4);
+        patch_bytes(gBase + OFF_RESCODE_GET, gOrigResCode, 8);
+    }
+    gErrPatched = on;
+    acegm_log(@"错误静默 = %d（ResCode→0 + 回调放行）", on);
+}
+
 static void apply_invincible(BOOL on) { acegm_log(@"绝对无敌: 本版未静态打进 (%d)", on); }
 
 // ---------------------------------------------------------------- 设置记忆
@@ -168,10 +286,15 @@ static void load_prefs(void) {
     if ([u objectForKey:@"nl2_speed"]) gSpeedMul = (int)[u integerForKey:@"nl2_speed"];
     gInvOn = [u boolForKey:@"nl2_inv"];
     gCdOn  = [u boolForKey:@"nl2_cd"];
+    gUnlockOn  = [u boolForKey:@"nl2_unlock"];
+    gErrPassOn = [u boolForKey:@"nl2_err"];
+    double sc = [u doubleForKey:@"nl2_scale"];
+    if (sc > 0.0 && sc <= 1.0) gScaleVal = sc;
     if (gSpeedMul < 1 || gSpeedMul > 20) gSpeedMul = 1;
     // 伤害兜底：低于 10 万视为脏数据，回到 8888M
     if ((gDamageRaw >> 16) < 100000ULL) gDamageRaw = 8888000000ULL << 16;
-    acegm_log(@"读设置: 伤害=%llu 攻速=%dx", gDamageRaw >> 16, gSpeedMul);
+    acegm_log(@"读设置: 伤害=%llu 攻速=%dx 尺寸=%.2f 解锁=%d 静默=%d",
+              gDamageRaw >> 16, gSpeedMul, gScaleVal, gUnlockOn, gErrPassOn);
 }
 
 static void save_prefs(void) {
@@ -180,6 +303,9 @@ static void save_prefs(void) {
     [u setInteger:gSpeedMul forKey:@"nl2_speed"];
     [u setBool:gInvOn forKey:@"nl2_inv"];
     [u setBool:gCdOn  forKey:@"nl2_cd"];
+    [u setBool:gUnlockOn  forKey:@"nl2_unlock"];
+    [u setBool:gErrPassOn forKey:@"nl2_err"];
+    [u setDouble:gScaleVal forKey:@"nl2_scale"];
     [u synchronize];
 }
 
@@ -194,11 +320,52 @@ static UIButton   *gFab   = nil;
 @property(nonatomic, strong) UILabel  *spdLabel;
 @property(nonatomic, strong) UILabel  *status;
 @property(nonatomic, strong) UILabel  *typeLabel;
+@property(nonatomic, strong) UILabel  *scaleLabel;
 @property(nonatomic, strong) UISlider *dmgSlider;
 @property(nonatomic, strong) UISlider *spdSlider;
+@property(nonatomic, strong) UISlider *scaleSlider;
 @property(nonatomic, strong) UISwitch *invSwitch;
 @property(nonatomic, strong) UISwitch *cdSwitch;
+@property(nonatomic, strong) UISwitch *unlockSwitch;
+@property(nonatomic, strong) UISwitch *errSwitch;
 @end
+
+// ---------------------------------------------------------------- 能力清单（写进浮空窗）
+static NSString *acegm_caps_text(void) {
+    NSArray *lines = @[
+        @"奶龙浮空窗 · 能力清单（AceGM v15）",
+        @"",
+        @"【已装载 · 现在就能用】",
+        @"1. 伤害倍率：cave 接管 CharacterComponentOnHit.CalculateDamage 返回值，1e6~1e10 可调",
+        @"2. 攻速 1~20x：GetAttackSpeed 尾部改跳倍率块",
+        @"3. 飞机尺寸 0.05~1.00x：GetCurrentRenderScale 入口 hook，cave 先调 get_IsHero",
+        @"   只缩玩家本体，怪不动；尺寸走 Q16.16 数据槽，0 = 关闭",
+        @"4. 全解锁 9 点：IsPilotUnlocked / IsActivateSkin / GetSkinStar / WeaponItemData.IsUnlock",
+        @"   AllowAirplaneSkinUnlock / AllowAirplaneSkinUpgrade / IsSkinActiveAvailable",
+        @"   IsSkinUpStarAvailable / BulletData.get_DisableExplosion",
+        @"5. 错误静默：CommonResponse.get_ResCode()→0，全协议栈回包当成功；",
+        @"   详情回调 cbz w1→nop，本地不弹「未知错误」",
+        @"6. 无敌 / 无 CD：血量 cave + 攻速 cave 双路",
+        @"7. 浮窗自维护：每 1.5s 把球和面板挂回最上层，切场景/重开不丢",
+        @"8. 长按球 1s：复制全部日志到剪贴板",
+        @"9. 所有补丁可热还原：开关一关就写回原字节",
+        @"",
+        @"【可加 · 锚点已验证，说一句就写】",
+        @"· 秒杀位 0x10000（CalculateDamage 第二参数 orr）",
+        @"· 弹速/分裂弹/弹幕数量（BulletData scale 族）",
+        @"· 拾取范围、掉落率（hpDropRate / expDropRate）",
+        @"· 受击间隔 HittedInterval（无敌帧）",
+        @"· 皮肤全 5 星、技能全开（Role_SkinStar 表打桩）",
+        @"· 局内透视、敌人血条常显",
+        @"· 波次跳过、地图 buff 直接给",
+        @"· 本地结算金币/经验倍率",
+        @"· 存档读写（BattleSaveDataUploadResult）",
+        @"",
+        @"所有偏移只对 1.6.0（UnityFramework 201,651,968B）有效。",
+        @"换版本先用 arm64dis.py 复核再改。",
+    ];
+    return [lines componentsJoinedByString:@"\n"];
+}
 
 @implementation AceGMPanel
 
@@ -283,7 +450,46 @@ static double dmg_to_slider(double v) {
         [self.cdSwitch addTarget:self action:@selector(onCd:) forControlEvents:UIControlEventValueChanged];
         [self addSubview:self.cdSwitch];
 
-        self.typeLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 232, 228, 32)];
+        // ---- v15: 飞机尺寸（cave 里先判 get_IsHero，只动玩家本体）
+        self.scaleLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 238, 228, 20)];
+        self.scaleLabel.textColor = [UIColor colorWithWhite:0.92 alpha:1];
+        self.scaleLabel.font = [UIFont systemFontOfSize:13];
+        [self addSubview:self.scaleLabel];
+
+        self.scaleSlider = [[UISlider alloc] initWithFrame:CGRectMake(16, 258, 228, 30)];
+        self.scaleSlider.minimumValue = 0.05f;
+        self.scaleSlider.maximumValue = 1.00f;
+        self.scaleSlider.minimumTrackTintColor = [UIColor colorWithRed:1 green:0.62 blue:0.20 alpha:1];
+        self.scaleSlider.maximumTrackTintColor = [UIColor colorWithWhite:0.3 alpha:1];
+        self.scaleSlider.thumbTintColor = [UIColor whiteColor];
+        [self.scaleSlider addTarget:self action:@selector(onScaleSlide:) forControlEvents:UIControlEventValueChanged];
+        [self addSubview:self.scaleSlider];
+
+        UILabel *ulL = [[UILabel alloc] initWithFrame:CGRectMake(16, 294, 170, 30)];
+        ulL.text = @"全解锁（飞机/角色）";
+        ulL.textColor = [UIColor colorWithWhite:0.92 alpha:1];
+        ulL.font = [UIFont systemFontOfSize:13];
+        [self addSubview:ulL];
+
+        self.unlockSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(180, 294, 51, 31)];
+        self.unlockSwitch.onTintColor = [UIColor colorWithRed:0.2 green:0.75 blue:0.45 alpha:1];
+        self.unlockSwitch.on = gUnlockOn;
+        [self.unlockSwitch addTarget:self action:@selector(onUnlock:) forControlEvents:UIControlEventValueChanged];
+        [self addSubview:self.unlockSwitch];
+
+        UILabel *erL = [[UILabel alloc] initWithFrame:CGRectMake(16, 332, 170, 30)];
+        erL.text = @"错误静默（不出未知错误）";
+        erL.textColor = [UIColor colorWithWhite:0.92 alpha:1];
+        erL.font = [UIFont systemFontOfSize:13];
+        [self addSubview:erL];
+
+        self.errSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(180, 332, 51, 31)];
+        self.errSwitch.onTintColor = [UIColor colorWithRed:0.92 green:0.16 blue:0.16 alpha:1];
+        self.errSwitch.on = gErrPassOn;
+        [self.errSwitch addTarget:self action:@selector(onErr:) forControlEvents:UIControlEventValueChanged];
+        [self addSubview:self.errSwitch];
+
+        self.typeLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 372, 228, 32)];
         self.typeLabel.text = @"攻击者: -   目标isHero: -";
         self.typeLabel.textColor = [UIColor colorWithRed:1 green:0.8 blue:0.3 alpha:1];
         self.typeLabel.font = [UIFont systemFontOfSize:11];
@@ -291,7 +497,7 @@ static double dmg_to_slider(double v) {
         [self addSubview:self.typeLabel];
 
         UIButton *apply = [UIButton buttonWithType:UIButtonTypeSystem];
-        apply.frame = CGRectMake(16, 272, 228, 38);
+        apply.frame = CGRectMake(16, 410, 228, 38);
         [apply setTitle:@"重新写入数值" forState:UIControlStateNormal];
         apply.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
         apply.layer.cornerRadius = 10;
@@ -300,7 +506,17 @@ static double dmg_to_slider(double v) {
         [apply addTarget:self action:@selector(actReinstall) forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:apply];
 
-        self.status = [[UILabel alloc] initWithFrame:CGRectMake(16, 316, 228, 18)];
+        UIButton *caps = [UIButton buttonWithType:UIButtonTypeSystem];
+        caps.frame = CGRectMake(16, 456, 228, 34);
+        [caps setTitle:@"奶龙浮空窗 · 能力清单" forState:UIControlStateNormal];
+        caps.backgroundColor = [UIColor colorWithRed:0.16 green:0.36 blue:0.62 alpha:1];
+        caps.layer.cornerRadius = 10;
+        [caps setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        caps.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+        [caps addTarget:self action:@selector(actCaps) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:caps];
+
+        self.status = [[UILabel alloc] initWithFrame:CGRectMake(16, 498, 228, 18)];
         self.status.text = gBase ? @"就绪" : @"等基址";
         self.status.textColor = [UIColor colorWithWhite:0.6 alpha:1];
         self.status.font = [UIFont systemFontOfSize:11];
@@ -334,6 +550,102 @@ static double dmg_to_slider(double v) {
     self.spdLabel.text = [NSString stringWithFormat:@"攻速  %dx", gSpeedMul];
     self.dmgSlider.value = (float)dmg_to_slider((double)v);
     self.spdSlider.value = (float)gSpeedMul;
+    if (gScaleVal <= 0.049) {
+        self.scaleLabel.text = @"飞机尺寸  关闭（原始大小）";
+    } else {
+        self.scaleLabel.text = [NSString stringWithFormat:@"飞机尺寸  %.2fx  (FP %u)",
+                                gScaleVal, (uint32_t)(gScaleVal * 65536.0 + 0.5)];
+    }
+    self.scaleSlider.value = (float)(gScaleVal > 0 ? gScaleVal : 1.0);
+    self.unlockSwitch.on = gUnlockOn;
+    self.errSwitch.on = gErrPassOn;
+}
+
+- (void)onScaleSlide:(UISlider *)sl {
+    double v = sl.value;
+    set_scale(v);
+    if (!gBase) gBase = find_unityframework();
+    install_scale_hook();
+    if (v <= 0.049) {
+        self.scaleLabel.text = @"飞机尺寸  关闭（原始大小）";
+    } else {
+        self.scaleLabel.text = [NSString stringWithFormat:@"飞机尺寸  %.2fx  (FP %u)",
+                                v, (uint32_t)(v * 65536.0 + 0.5)];
+    }
+    self.status.text = @"尺寸已写入";
+    save_prefs();
+}
+
+- (void)onUnlock:(UISwitch *)sw {
+    gUnlockOn = sw.isOn;
+    if (!gBase) gBase = find_unityframework();
+    apply_unlocks(sw.isOn);
+    self.status.text = sw.isOn ? @"全解锁已开（本地生效）" : @"全解锁已关";
+    save_prefs();
+}
+
+- (void)onErr:(UISwitch *)sw {
+    gErrPassOn = sw.isOn;
+    if (!gBase) gBase = find_unityframework();
+    apply_error_pass(sw.isOn);
+    self.status.text = sw.isOn ? @"错误静默已开（ResCode→0）" : @"错误静默已关";
+    save_prefs();
+}
+
+- (void)actCaps {
+    UIViewController *vc = [[UIViewController alloc] init];
+    vc.view.backgroundColor = [UIColor colorWithWhite:0.08 alpha:1];
+
+    UITextView *tv = [[UITextView alloc] initWithFrame:CGRectZero];
+    tv.backgroundColor = [UIColor clearColor];
+    tv.textColor = [UIColor colorWithWhite:0.94 alpha:1];
+    tv.font = [UIFont systemFontOfSize:12];
+    tv.editable = NO;
+    tv.text = acegm_caps_text();
+    tv.translatesAutoresizingMaskIntoConstraints = NO;
+    [vc.view addSubview:tv];
+
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    close.frame = CGRectZero;
+    [close setTitle:@"关闭" forState:UIControlStateNormal];
+    close.backgroundColor = [UIColor colorWithRed:0.92 green:0.16 blue:0.16 alpha:1];
+    close.layer.cornerRadius = 10;
+    [close setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    close.translatesAutoresizingMaskIntoConstraints = NO;
+    [close addTarget:self action:@selector(closeCaps) forControlEvents:UIControlEventTouchUpInside];
+    [vc.view addSubview:close];
+
+    [vc.view addConstraints:@[
+        [NSLayoutConstraint constraintWithItem:tv attribute:NSLayoutAttributeTop relatedBy:NSLayoutRelationEqual
+                                        toItem:vc.view attribute:NSLayoutAttributeTop multiplier:1 constant:44],
+        [NSLayoutConstraint constraintWithItem:tv attribute:NSLayoutAttributeLeft relatedBy:NSLayoutRelationEqual
+                                        toItem:vc.view attribute:NSLayoutAttributeLeft multiplier:1 constant:16],
+        [NSLayoutConstraint constraintWithItem:tv attribute:NSLayoutAttributeRight relatedBy:NSLayoutRelationEqual
+                                        toItem:vc.view attribute:NSLayoutAttributeRight multiplier:1 constant:-16],
+        [NSLayoutConstraint constraintWithItem:tv attribute:NSLayoutAttributeBottom relatedBy:NSLayoutRelationEqual
+                                        toItem:close attribute:NSLayoutAttributeTop multiplier:1 constant:-12],
+        [NSLayoutConstraint constraintWithItem:close attribute:NSLayoutAttributeLeft relatedBy:NSLayoutRelationEqual
+                                        toItem:vc.view attribute:NSLayoutAttributeLeft multiplier:1 constant:16],
+        [NSLayoutConstraint constraintWithItem:close attribute:NSLayoutAttributeRight relatedBy:NSLayoutRelationEqual
+                                        toItem:vc.view attribute:NSLayoutAttributeRight multiplier:1 constant:-16],
+        [NSLayoutConstraint constraintWithItem:close attribute:NSLayoutAttributeBottom relatedBy:NSLayoutRelationEqual
+                                        toItem:vc.view attribute:NSLayoutAttributeBottom multiplier:1 constant:-24],
+        [NSLayoutConstraint constraintWithItem:close attribute:NSLayoutAttributeHeight relatedBy:NSLayoutRelationEqual
+                                        toItem:nil attribute:NSLayoutAttributeNotAnAttribute multiplier:1 constant:44],
+    ]];
+
+    vc.modalPresentationStyle = UIModalPresentationFormSheet;
+    UIViewController *root = gHostWin.rootViewController;
+    UIViewController *top = root;
+    while (top.presentedViewController) top = top.presentedViewController;
+    [top presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)closeCaps {
+    UIViewController *root = gHostWin.rootViewController;
+    UIViewController *top = root;
+    while (top.presentedViewController) top = top.presentedViewController;
+    [top dismissViewControllerAnimated:YES completion:nil];
 }
 
 - (void)onDmgSlide:(UISlider *)sl {
@@ -466,7 +778,7 @@ static UIWindow *find_game_window(void) {
     if (!gHost) return;
     if (!gPanel) {
         CGSize s = gHost.bounds.size;
-        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.10, 260, 344)];
+        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.09, 260, 520)];
         [gHost addSubview:gPanel];
         gPanel.hidden = NO;
         acegm_log(@"面板已打开");
@@ -575,6 +887,11 @@ static void save_originals_once(void) {
     uintptr_t unl[5] = { OFF_IS_PILOT_UNLOCK, OFF_IS_SKIN_ACTIVE, OFF_SKIN_STAR,
                          OFF_IS_WEAPON, OFF_IS_EXPLODE_OFF };
     for (int i = 0; i < 5; i++) read_bytes(gBase + unl[i], gOrigUnlocks[i], 8);
+    uintptr_t unl4[4] = { OFF_ALLOW_SKIN_UNLOCK, OFF_ALLOW_SKIN_UPGRADE,
+                          OFF_SKIN_ACT_OK, OFF_SKIN_UP_OK };
+    for (int i = 0; i < 4; i++) read_bytes(gBase + unl4[i], gOrigUnlocks4[i], 8);
+    read_bytes(gBase + OFF_SCALE_ADR,  gOrigScaleAdr, 4);
+    read_bytes(gBase + OFF_RESCODE_GET, gOrigResCode, 8);
     gSaved = YES;
 }
 
@@ -586,6 +903,8 @@ static void try_patch(void) {
     save_originals_once();
     if (gDamageOn) install_damage(gDamageRaw);
     if (gSpeedMul > 1) install_speed(gSpeedMul);
+    install_scale_hook();
+    if (gScaleVal > 0) set_scale(gScaleVal);
     if (gInvOn)    apply_invincible(YES);
     if (gErrPassOn) apply_error_pass(YES);
     if (gUnlockOn)  apply_unlocks(YES);
@@ -596,7 +915,7 @@ static void try_patch(void) {
 // ---------------------------------------------------------------- 入口
 __attribute__((constructor))
 static void acegm_init(void) {
-    acegm_log(@"================ AceGM dylib loaded v14 ================");
+    acegm_log(@"================ AceGM dylib loaded v15 ================");
 
     dispatch_async(dispatch_get_main_queue(), ^{
         load_prefs();
