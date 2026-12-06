@@ -62,15 +62,25 @@ static uint8_t gOrigInvincible[8];
 static uint8_t gOrigImmune[8];
 static int     gSpeedMul = 1;
 static BOOL    gInvOn    = NO;
+static BOOL    gAutoPatch = NO;   // 诊断版：默认不自动打补丁
+static BOOL    gPatched   = NO;
+static void    try_patch(void);   // 前置声明
 static __weak UIWindow *gHostWin = nil;
 
 // ---------------------------------------------------------------- 日志
 // 同时写 NSLog 和 Documents/AceGM.log（用户不开 syslog 也能自证加载）
+static NSMutableArray *gLogs = nil;
+
 static void acegm_log(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     NSLog(@"[AceGM] %@", s);
+    if (!gLogs) gLogs = [NSMutableArray array];
+    @synchronized (gLogs) {
+        [gLogs addObject:s];
+        while (gLogs.count > 120) [gLogs removeObjectAtIndex:0];
+    }
     @try {
         NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         if (!dir) dir = NSTemporaryDirectory();
@@ -313,15 +323,16 @@ static UIButton   *gFab   = nil;
         self.dmgLabel.font = [UIFont systemFontOfSize:12];
         [self addSubview:self.dmgLabel];
 
-        [self addButton:@"设置伤害"       y:56  action:@selector(actDamage)];
-        [self addButton:[self speedTitle]  y:92  action:@selector(actSpeed)];
-        [self addButton:gHpOn     ? @"免伤: 开"     : @"免伤: 关"     y:128 action:@selector(actHp)];
-        [self addButton:gInvOn    ? @"绝对无敌: 开" : @"绝对无敌: 关" y:164 action:@selector(actInv)];
-        [self addButton:gUnlockOn ? @"全解锁: 开"   : @"全解锁: 关"   y:200 action:@selector(actUnlock)];
-        [self addButton:gErrPassOn? @"错误放行: 开" : @"错误放行: 关" y:236 action:@selector(actErr)];
-        [self addButton:@"重装全部补丁"   y:272 action:@selector(actReinstall)];
+        [self addButton:@"安装补丁（手动）" y:56  action:@selector(actPatch)];
+        [self addButton:@"设置伤害"       y:92  action:@selector(actDamage)];
+        [self addButton:[self speedTitle]  y:128 action:@selector(actSpeed)];
+        [self addButton:gHpOn     ? @"免伤: 开"     : @"免伤: 关"     y:164 action:@selector(actHp)];
+        [self addButton:gInvOn    ? @"绝对无敌: 开" : @"绝对无敌: 关" y:200 action:@selector(actInv)];
+        [self addButton:gUnlockOn ? @"全解锁: 开"   : @"全解锁: 关"   y:236 action:@selector(actUnlock)];
+        [self addButton:gErrPassOn? @"错误放行: 开" : @"错误放行: 关" y:272 action:@selector(actErr)];
+        [self addButton:@"重装全部补丁"   y:308 action:@selector(actReinstall)];
 
-        self.status = [[UILabel alloc] initWithFrame:CGRectMake(12, 310, 216, 18)];
+        self.status = [[UILabel alloc] initWithFrame:CGRectMake(12, 346, 216, 18)];
         self.status.text = gBase ? @"就绪" : @"补丁未装（等基址）";
         self.status.textColor = [UIColor colorWithWhite:0.75 alpha:1];
         self.status.font = [UIFont systemFontOfSize:11];
@@ -386,6 +397,13 @@ static UIButton   *gFab   = nil;
     if (vc) [vc presentViewController:ac animated:YES completion:nil];
 }
 
+- (void)actPatch {
+    gAutoPatch = YES;
+    gPatched = NO;
+    try_patch();
+    self.status.text = gBase ? @"补丁已装" : @"基址未就绪";
+}
+
 - (NSString *)speedTitle {
     return [NSString stringWithFormat:@"攻速: %dx", gSpeedMul];
 }
@@ -397,34 +415,34 @@ static UIButton   *gFab   = nil;
     else if (gSpeedMul == 5) next = 10;
     else next = 1;
     if (next == 1) uninstall_speed(); else install_speed(next);
-    [[self buttonAtY:92] setTitle:[self speedTitle] forState:UIControlStateNormal];
+    [[self buttonAtY:128] setTitle:[self speedTitle] forState:UIControlStateNormal];
     save_prefs();
 }
 
 - (void)actInv {
     apply_invincible(!gInvOn);
-    [[self buttonAtY:164] setTitle:gInvOn ? @"绝对无敌: 开" : @"绝对无敌: 关" forState:UIControlStateNormal];
+    [[self buttonAtY:200] setTitle:gInvOn ? @"绝对无敌: 开" : @"绝对无敌: 关" forState:UIControlStateNormal];
     save_prefs();
 }
 
 - (void)actHp {
     gHpOn = !gHpOn;
     if (gHpOn) install_hp(gHpRaw); else uninstall_hp();
-    [[self buttonAtY:128] setTitle:gHpOn ? @"免伤: 开" : @"免伤: 关" forState:UIControlStateNormal];
+    [[self buttonAtY:164] setTitle:gHpOn ? @"免伤: 开" : @"免伤: 关" forState:UIControlStateNormal];
     save_prefs();
 }
 
 - (void)actUnlock {
     gUnlockOn = !gUnlockOn;
     apply_unlocks(gUnlockOn);
-    [[self buttonAtY:200] setTitle:gUnlockOn ? @"全解锁: 开" : @"全解锁: 关" forState:UIControlStateNormal];
+    [[self buttonAtY:236] setTitle:gUnlockOn ? @"全解锁: 开" : @"全解锁: 关" forState:UIControlStateNormal];
     save_prefs();
 }
 
 - (void)actErr {
     gErrPassOn = !gErrPassOn;
     apply_error_pass(gErrPassOn);
-    [[self buttonAtY:236] setTitle:gErrPassOn ? @"错误放行: 开" : @"错误放行: 关" forState:UIControlStateNormal];
+    [[self buttonAtY:272] setTitle:gErrPassOn ? @"错误放行: 开" : @"错误放行: 关" forState:UIControlStateNormal];
     save_prefs();
 }
 
@@ -515,7 +533,7 @@ static UIWindow *find_game_window(void) {
     if (!gHost) return;
     if (!gPanel) {
         CGSize s = gHost.bounds.size;
-        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.18, 240, 336)];
+        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.14, 240, 372)];
         [gHost addSubview:gPanel];
         gPanel.hidden = NO;
         acegm_log(@"面板已打开");
@@ -525,6 +543,20 @@ static UIWindow *find_game_window(void) {
     } else {
         gPanel.hidden = !gPanel.hidden;
     }
+}
+
+- (void)onFabLong:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    NSString *txt = gLogs ? [gLogs componentsJoinedByString:@"\n"] : @"(无日志)";
+    UIPasteboard.generalPasteboard.string = txt;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"日志已复制"
+                                message:[NSString stringWithFormat:@"共 %lu 条，粘贴发给我\n\n%@",
+                                         (unsigned long)gLogs.count,
+                                         txt.length > 600 ? [txt substringFromIndex:txt.length - 600] : txt]
+                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    UIViewController *vc = gHostWin.rootViewController;
+    if (vc) [vc presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)onFabPan:(UIPanGestureRecognizer *)g {
@@ -584,6 +616,9 @@ static BOOL ensure_ui(void) {
         }
         [gFab addTarget:[AceHelper shared] action:@selector(toggleGM) forControlEvents:UIControlEventTouchUpInside];
         [gFab addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:[AceHelper shared] action:@selector(onFabPan:)]];
+        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:[AceHelper shared] action:@selector(onFabLong:)];
+        lp.minimumPressDuration = 1.0;
+        [gFab addGestureRecognizer:lp];
         [host addSubview:gFab];
         acegm_log(@"悬浮球已挂到游戏 window x=%.0f y=%.0f", gFab.frame.origin.x, gFab.frame.origin.y);
     } else if (gFab.superview != host) {
@@ -610,10 +645,9 @@ static void save_originals_once(void) {
     gSaved = YES;
 }
 
-static BOOL gPatched = NO;
-
 static void try_patch(void) {
     if (gPatched) return;
+    if (!gAutoPatch) return;
     if (!gBase) gBase = find_unityframework();
     if (!gBase) return;
     save_originals_once();
