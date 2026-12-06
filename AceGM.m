@@ -16,6 +16,13 @@
 #include <stdlib.h>
 #include <errno.h>
 
+// CI 里由 make_avatar_h.py 生成（base64 的 156x156 PNG）。
+// 本地没有该文件时自动跳过，球退回 "GM" 文字。
+#if __has_include("avatar_data.h")
+#import "avatar_data.h"
+#define HAVE_AVATAR 1
+#endif
+
 // ---------------------------------------------------------------- 偏移表
 // 全部为 UnityFramework 镜像内偏移（vmaddr==fileoff）
 static const uintptr_t OFF_CALLSITE      = 0x64c59ac;  // bl CalculateDamage
@@ -327,6 +334,45 @@ static UIButton   *gFab   = nil;
 }
 @end
 
+// ---------------------------------------------------------------- 球图标
+// 把 PNG 画进圆形、再把接近纯白的像素抠成透明，避免白底方块糊在游戏画面上
+static UIImage *make_avatar_icon(CGFloat px) {
+#ifdef HAVE_AVATAR
+    NSData *d = [[NSData alloc] initWithBase64EncodedString:kAvatarB64 options:0];
+    UIImage *src = d ? [UIImage imageWithData:d] : nil;
+    if (!src || !src.CGImage) return nil;
+
+    int w = (int)px, h = (int)px;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, (size_t)w * 4, cs, kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return nil;
+
+    CGContextAddEllipseInRect(ctx, CGRectMake(0, 0, w, h));
+    CGContextClip(ctx);
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), src.CGImage);
+
+    uint8_t *px8 = (uint8_t *)CGBitmapContextGetData(ctx);
+    if (px8) {
+        for (int i = 0; i < w * h; i++) {
+            uint8_t *q = px8 + (size_t)i * 4;
+            if (q[0] > 236 && q[1] > 236 && q[2] > 236) q[3] = 0;
+        }
+    }
+
+    CGImageRef cg = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!cg) return nil;
+    UIImage *out = [UIImage imageWithCGImage:cg scale:3.0 orientation:UIImageOrientationUp];
+    CGImageRelease(cg);
+    acegm_log(@"球图标已生成 %.0fx%.0f", out.size.width, out.size.height);
+    return out;
+#else
+    return nil;
+#endif
+}
+
 // ---------------------------------------------------------------- 浮窗
 // v3：v2 自建的全屏高 level UIWindow 会挡住游戏自己的弹窗（用户协议「同意」点不动）。
 // 改成把球和面板直接 addSubview 到游戏自己的 UIWindow 上，不建第二个窗口，零遮挡。
@@ -417,9 +463,17 @@ static BOOL ensure_ui(void) {
         gFab.layer.cornerRadius = 26;
         gFab.layer.borderWidth = 2;
         gFab.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.5].CGColor;
-        [gFab setTitle:@"GM" forState:UIControlStateNormal];
-        [gFab setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        gFab.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+        UIImage *icon = make_avatar_icon(156);
+        if (icon) {
+            [gFab setImage:icon forState:UIControlStateNormal];
+            gFab.backgroundColor = [UIColor clearColor];
+            gFab.layer.borderWidth = 0;
+            gFab.layer.cornerRadius = 0;
+        } else {
+            [gFab setTitle:@"GM" forState:UIControlStateNormal];
+            [gFab setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            gFab.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+        }
         [gFab addTarget:[AceHelper shared] action:@selector(toggleGM) forControlEvents:UIControlEventTouchUpInside];
         [gFab addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:[AceHelper shared] action:@selector(onFabPan:)]];
         [host addSubview:gFab];

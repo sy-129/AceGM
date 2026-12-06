@@ -24,6 +24,13 @@ jobs:
           uname -m
           xcrun --sdk iphoneos --show-sdk-path
 
+      - name: Prepare avatar icon
+        run: |
+          sips -Z 156 -s format png avatar.jpg --out avatar.png >/dev/null
+          python3 make_avatar_h.py
+          ls -l avatar.png avatar_data.h
+          head -c 120 avatar_data.h; echo
+
       - name: Build AceGM.dylib
         run: |
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
@@ -52,9 +59,9 @@ jobs:
         if: success()
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3
-          name: AceGM v3
-          body: 弹壳战机 1.6.0 注入式 GM 动态库 v3（arm64）— 球改挂游戏 window，不再遮挡游戏弹窗按钮
+          tag_name: v4
+          name: AceGM v4
+          body: 弹壳战机 1.6.0 注入式 GM 动态库 v4（arm64）— 悬浮球换成奶龙头像，抠白+圆裁，不再遮挡游戏弹窗
           files: AceGM.dylib
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
