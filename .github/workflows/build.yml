@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 concurrency:
   group: acegm-build
   cancel-in-progress: true
@@ -45,11 +48,12 @@ jobs:
           if-no-files-found: error
 
       - name: Attach to release
-        if: success() && github.ref == 'refs/heads/main'
+        if: success()
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1
           name: AceGM v1
+          body: 弹壳战机 1.6.0 注入式 GM 动态库（arm64）
           files: AceGM.dylib
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
