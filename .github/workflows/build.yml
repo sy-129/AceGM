@@ -1,0 +1,47 @@
+name: build-dylib
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show SDK
+        run: xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Build AceGM.dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=15.0 \
+            -framework UIKit \
+            -framework Foundation \
+            -install_name @executable_path/Frameworks/AceGM.dylib \
+            AceGM.m -o AceGM.dylib
+          ls -lh AceGM.dylib
+          file AceGM.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AceGM-dylib
+          path: AceGM.dylib
+
+      - name: Attach to release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1
+          name: AceGM v1
+          files: AceGM.dylib
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
