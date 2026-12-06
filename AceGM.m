@@ -45,6 +45,7 @@ static uint8_t gOrigSetHp[4];
 static uint8_t gOrigErrCbz[4];
 static uint8_t gOrigUnlocks[5][8];
 static BOOL    gSaved = NO;
+static UIWindow *gHostWin = nil;
 
 // ---------------------------------------------------------------- 日志
 // 同时写 NSLog 和 Documents/AceGM.log（用户不开 syslog 也能自证加载）
@@ -201,7 +202,6 @@ static void apply_error_pass(BOOL on) {
 static UIView     *gHost  = nil;   // 面板/球的宿主（独立浮窗的 root view）
 static AceGMPanel *gPanel = nil;
 static UIButton   *gFab   = nil;
-static UIWindow   *gWin   = nil;
 
 @interface AceGMPanel : UIView
 @property(nonatomic, strong) UILabel *dmgLabel;
@@ -295,7 +295,7 @@ static UIWindow   *gWin   = nil;
         wk.dmgLabel.text = [NSString stringWithFormat:@"当前伤害 %llu", v];
         wk.status.text = [NSString stringWithFormat:@"伤害已应用 = %llu", v];
     }]];
-    UIViewController *vc = gWin.rootViewController;
+    UIViewController *vc = gHostWin.rootViewController;
     if (vc) [vc presentViewController:ac animated:YES completion:nil];
 }
 
@@ -328,25 +328,21 @@ static UIWindow   *gWin   = nil;
 @end
 
 // ---------------------------------------------------------------- 浮窗
-// v2 关键：不走 [UIApplication windows]（iOS15+ scene 化后常为空），
-// 自己建 UIWindow 绑 UIWindowScene，windowLevel 高于游戏；空白处 hitTest 穿透。
-@interface AcePassView : UIView @end
-@implementation AcePassView
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    UIView *v = [super hitTest:point withEvent:event];
-    return (v == self) ? nil : v;
-}
-@end
+// v3：v2 自建的全屏高 level UIWindow 会挡住游戏自己的弹窗（用户协议「同意」点不动）。
+// 改成把球和面板直接 addSubview 到游戏自己的 UIWindow 上，不建第二个窗口，零遮挡。
+static BOOL      gMaintainStarted = NO;
 
-static UIWindowScene *current_scene(void) {
-    UIWindowScene *fb = nil;
+static UIWindow *find_game_window(void) {
+    NSMutableArray<UIWindow *> *cand = [NSMutableArray array];
     for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
         if (![s isKindOfClass:[UIWindowScene class]]) continue;
-        UIWindowScene *ws = (UIWindowScene *)s;
-        if (ws.activationState == UISceneActivationStateForegroundActive) return ws;
-        if (!fb) fb = ws;
+        for (UIWindow *w in ((UIWindowScene *)s).windows) {
+            if (!w || w.hidden) continue;
+            [cand addObject:w];
+        }
     }
-    return fb;
+    for (UIWindow *w in cand) if (w.isKeyWindow) return w;
+    return cand.count ? cand.firstObject : nil;
 }
 
 @interface AceHelper : NSObject
@@ -367,8 +363,7 @@ static UIWindowScene *current_scene(void) {
     if (!gHost) return;
     if (!gPanel) {
         CGSize s = gHost.bounds.size;
-        CGFloat w = 240;
-        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.25, w, 266)];
+        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.22, 240, 266)];
         [gHost addSubview:gPanel];
         gPanel.hidden = NO;
         acegm_log(@"面板已打开");
@@ -391,35 +386,33 @@ static UIWindowScene *current_scene(void) {
 }
 @end
 
-// 建立独立浮窗并挂上悬浮球。返回 YES 表示球已经在屏幕上。
+static BOOL ensure_ui(void);   // 前置声明
+
+// 每秒兜一次：游戏切场景/重建 window 后球会丢，重新挂回去并提到最上层
+static void start_maintain(void) {
+    if (gMaintainStarted) return;
+    gMaintainStarted = YES;
+    NSTimer *t = [NSTimer timerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *tm) {
+        if (!gFab || !gFab.superview || gFab.superview != gHostWin) {
+            if (!ensure_ui()) return;
+        }
+        if (gHostWin) [gHostWin bringSubviewToFront:gFab];
+        if (gPanel && !gPanel.hidden && gPanel.superview != gHostWin && gHostWin)
+            [gHostWin addSubview:gPanel];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
+}
+
+// 把球挂到游戏 window 上。返回 YES 表示球已经在屏幕上。
 static BOOL ensure_ui(void) {
-    UIWindowScene *scene = current_scene();
-    if (!scene) return NO;
-
-    if (!gWin || gWin.windowScene != scene) {
-        gWin = [[UIWindow alloc] initWithWindowScene:scene];
-        gWin.frame = scene.coordinateSpace.bounds;
-        gWin.windowLevel = UIWindowLevelAlert + 100;
-        gWin.backgroundColor = [UIColor clearColor];
-        AcePassView *root = [[AcePassView alloc] initWithFrame:gWin.bounds];
-        root.backgroundColor = [UIColor clearColor];
-        UIViewController *vc = [[UIViewController alloc] init];
-        vc.view = root;
-        gWin.rootViewController = vc;
-        gWin.hidden = NO;
-        gHost = root;
-        acegm_log(@"浮窗已建 level=%.0f size=%.0fx%.0f",
-                  gWin.windowLevel, gWin.bounds.size.width, gWin.bounds.size.height);
-    } else {
-        gWin.hidden = NO;
-        if (!gHost) gHost = gWin.rootViewController.view;
-    }
-    if (!gHost) return NO;
-
-    if (!gFab) {
-        CGSize s = gHost.bounds.size;
+    UIWindow *host = find_game_window();
+    if (!host) return NO;
+    gHostWin = host;
+    gHost = host;                      // 球和面板的父视图就是游戏 window 本身
+    CGSize sz = host.bounds.size;
+    if (gFab == nil) {
         gFab = [UIButton buttonWithType:UIButtonTypeCustom];
-        gFab.frame = CGRectMake(s.width - 68, 130, 52, 52);
+        gFab.frame = CGRectMake(sz.width - 68, 130, 52, 52);
         gFab.backgroundColor = [UIColor colorWithRed:0 green:0.62 blue:0.32 alpha:0.9];
         gFab.layer.cornerRadius = 26;
         gFab.layer.borderWidth = 2;
@@ -429,11 +422,14 @@ static BOOL ensure_ui(void) {
         gFab.titleLabel.font = [UIFont boldSystemFontOfSize:16];
         [gFab addTarget:[AceHelper shared] action:@selector(toggleGM) forControlEvents:UIControlEventTouchUpInside];
         [gFab addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:[AceHelper shared] action:@selector(onFabPan:)]];
-        [gHost addSubview:gFab];
-        acegm_log(@"悬浮球已挂 x=%.0f y=%.0f", gFab.frame.origin.x, gFab.frame.origin.y);
-    } else if (gFab.superview != gHost) {
-        [gHost addSubview:gFab];
+        [host addSubview:gFab];
+        acegm_log(@"悬浮球已挂到游戏 window x=%.0f y=%.0f", gFab.frame.origin.x, gFab.frame.origin.y);
+    } else if (gFab.superview != host) {
+        [host addSubview:gFab];
+    } else {
+        [host bringSubviewToFront:gFab];
     }
+    start_maintain();
     return YES;
 }
 
