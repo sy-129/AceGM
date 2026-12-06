@@ -15,6 +15,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <dlfcn.h>
 
 // CI 里由 make_avatar_h.py 生成（base64 的 156x156 PNG）。
 // 本地没有该文件时自动跳过，球退回 "GM" 文字。
@@ -78,6 +79,7 @@ static uint8_t gOrigImmune[8];
 static int     gSpeedMul = 1;
 static BOOL    gInvOn    = NO;
 static BOOL    gCdOn     = NO;
+static BOOL    gImmuneOn = NO;   // 绝对免伤四合一（控制/debuff/选中/穿透）
 static BOOL    gAutoPatch = YES;  // 写数据槽是安全的，恢复自动
 static BOOL    gPatched   = NO;
 static void    try_patch(void);   // 前置声明
@@ -175,6 +177,75 @@ static void install_damage(uint64_t raw) { write_slot(0, raw); }
 static void uninstall_damage(void)       { write_slot(0, 0); }
 static void install_speed(int mul)       { gSpeedMul = mul; write_slot(1, (uint64_t)(mul > 1 ? mul : 0)); }
 static void uninstall_speed(void)        { gSpeedMul = 1; write_slot(1, 0); }
+
+// ---------------------------------------------------------------- 绝对免伤（四合一）
+// 静态补丁把四个 getter 的入口换成了 cave：cave 读 this->klass，
+// 在 OFF_SLOT+0x80 的白名单里查到就 return 1，查不到走原逻辑。
+// 白名单和数量由 dylib 在这里填，未填时数量为 0 → 四个 getter 全走原逻辑（等于原版）。
+// 槽位: +0x40 白名单数量(u64)  +0x80 起的 klass 指针数组
+typedef void IL2Domain;
+typedef void IL2Assembly;
+typedef void IL2Image;
+typedef void IL2Class;
+
+static void *(*p_il2cpp_domain_get)(void);
+static void *(*p_il2cpp_domain_get_assemblies)(void *, size_t *);
+static void *(*p_il2cpp_assembly_get_image)(void *);
+static void *(*p_il2cpp_class_from_name)(void *, const char *, const char *);
+static const char *(*p_il2cpp_image_get_name)(void *);
+
+static void load_il2cpp(void) {
+    if (p_il2cpp_class_from_name) return;
+    p_il2cpp_domain_get           = dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+    p_il2cpp_domain_get_assemblies= dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
+    p_il2cpp_assembly_get_image   = dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
+    p_il2cpp_class_from_name      = dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
+    p_il2cpp_image_get_name       = dlsym(RTLD_DEFAULT, "il2cpp_image_get_name");
+}
+
+static void *il2_find_image(const char *prefix) {
+    if (!p_il2cpp_domain_get || !p_il2cpp_domain_get_assemblies || !p_il2cpp_assembly_get_image) return NULL;
+    void *dom = p_il2cpp_domain_get();
+    if (!dom) return NULL;
+    size_t n = 0;
+    void **asms = (void **)p_il2cpp_domain_get_assemblies(dom, &n);
+    if (!asms) return NULL;
+    size_t plen = strlen(prefix);
+    for (size_t i = 0; i < n; i++) {
+        void *img = p_il2cpp_assembly_get_image(asms[i]);
+        if (!img) continue;
+        const char *nm = p_il2cpp_image_get_name ? p_il2cpp_image_get_name(img) : NULL;
+        if (nm && strncmp(nm, prefix, plen) == 0) return img;
+    }
+    return NULL;
+}
+
+static void apply_immune(BOOL on) {
+    if (!gBase) { acegm_log(@"免疫: 基址未就绪"); return; }
+    volatile uint64_t *cnt = (volatile uint64_t *)(gBase + OFF_SLOT + 0x40);
+    if (!on) {
+        *cnt = 0;
+        acegm_log(@"免疫: 关闭（白名单已清空）");
+        return;
+    }
+    load_il2cpp();
+    if (!p_il2cpp_class_from_name) { acegm_log(@"免疫: 拿不到 il2cpp API"); return; }
+    void *img = il2_find_image("HotFixBattle");
+    if (!img) { acegm_log(@"免疫: 找不到 HotFixBattle 程序集"); return; }
+
+    // 只收录玩家操控的实体类；EntityHeroAI 可能是敌方 AI，故意不放进来
+    static const char *kNames[] = { "EntityHero", "EntityHeroNormal" };
+    volatile uint64_t *wl = (volatile uint64_t *)(gBase + OFF_SLOT + 0x80);
+    int n = 0;
+    for (int i = 0; i < 2; i++) {
+        void *k = p_il2cpp_class_from_name(img, "HotFix.BattleLogic", kNames[i]);
+        if (k) { wl[n++] = (uint64_t)k; }
+        acegm_log(@"免疫: %s -> %p", kNames[i], k);
+    }
+    __sync_synchronize();
+    *cnt = (uint64_t)n;
+    acegm_log(@"免疫: 白名单写入 %d 个 klass", n);
+}
 
 // ---- v15: 飞机尺寸（视觉缩放）写槽 idx 6 = OFF_SLOT+0x30
 static void set_scale(double val) {
@@ -286,6 +357,7 @@ static void load_prefs(void) {
     if ([u objectForKey:@"nl2_speed"]) gSpeedMul = (int)[u integerForKey:@"nl2_speed"];
     gInvOn = [u boolForKey:@"nl2_inv"];
     gCdOn  = [u boolForKey:@"nl2_cd"];
+    gImmuneOn = [u boolForKey:@"nl2_imm"];
     gUnlockOn  = [u boolForKey:@"nl2_unlock"];
     gErrPassOn = [u boolForKey:@"nl2_err"];
     double sc = [u doubleForKey:@"nl2_scale"];
@@ -303,6 +375,7 @@ static void save_prefs(void) {
     [u setInteger:gSpeedMul forKey:@"nl2_speed"];
     [u setBool:gInvOn forKey:@"nl2_inv"];
     [u setBool:gCdOn  forKey:@"nl2_cd"];
+    [u setBool:gImmuneOn forKey:@"nl2_imm"];
     [u setBool:gUnlockOn  forKey:@"nl2_unlock"];
     [u setBool:gErrPassOn forKey:@"nl2_err"];
     [u setDouble:gScaleVal forKey:@"nl2_scale"];
@@ -326,6 +399,7 @@ static UIButton   *gFab   = nil;
 @property(nonatomic, strong) UISlider *scaleSlider;
 @property(nonatomic, strong) UISwitch *invSwitch;
 @property(nonatomic, strong) UISwitch *cdSwitch;
+@property(nonatomic, strong) UISwitch *immSwitch;
 @property(nonatomic, strong) UISwitch *unlockSwitch;
 @property(nonatomic, strong) UISwitch *errSwitch;
 @end
@@ -516,7 +590,26 @@ static double dmg_to_slider(double v) {
         [caps addTarget:self action:@selector(actCaps) forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:caps];
 
-        self.status = [[UILabel alloc] initWithFrame:CGRectMake(16, 498, 228, 18)];
+        // ---- 绝对免伤：控制/debuff/选中/穿透 四个 getter 一起接管
+        UILabel *immL = [[UILabel alloc] initWithFrame:CGRectMake(16, 490, 200, 26)];
+        immL.text = @"绝对免伤（四合一）";
+        immL.textColor = [UIColor colorWithWhite:0.92 alpha:1];
+        immL.font = [UIFont systemFontOfSize:13];
+        [self addSubview:immL];
+
+        self.immSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(180, 490, 51, 31)];
+        self.immSwitch.onTintColor = [UIColor colorWithRed:0.92 green:0.16 blue:0.16 alpha:1];
+        self.immSwitch.on = gImmuneOn;
+        [self.immSwitch addTarget:self action:@selector(onImm:) forControlEvents:UIControlEventValueChanged];
+        [self addSubview:self.immSwitch];
+
+        UILabel *immSub = [[UILabel alloc] initWithFrame:CGRectMake(16, 518, 228, 14)];
+        immSub.text = @"不被选中 · 不触发碰撞 · 免控 · 免debuff";
+        immSub.textColor = [UIColor colorWithWhite:0.55 alpha:1];
+        immSub.font = [UIFont systemFontOfSize:10];
+        [self addSubview:immSub];
+
+        self.status = [[UILabel alloc] initWithFrame:CGRectMake(16, 538, 228, 18)];
         self.status.text = gBase ? @"就绪" : @"等基址";
         self.status.textColor = [UIColor colorWithWhite:0.6 alpha:1];
         self.status.font = [UIFont systemFontOfSize:11];
@@ -559,6 +652,7 @@ static double dmg_to_slider(double v) {
     self.scaleSlider.value = (float)(gScaleVal > 0 ? gScaleVal : 1.0);
     self.unlockSwitch.on = gUnlockOn;
     self.errSwitch.on = gErrPassOn;
+    self.immSwitch.on = gImmuneOn;
 }
 
 - (void)onScaleSlide:(UISlider *)sl {
@@ -693,6 +787,13 @@ static double dmg_to_slider(double v) {
     save_prefs();
 }
 
+- (void)onImm:(UISwitch *)sw {
+    gImmuneOn = sw.isOn;
+    apply_immune(gImmuneOn);
+    self.status.text = gImmuneOn ? @"绝对免伤已开（只认自己的实体）" : @"绝对免伤已关";
+    save_prefs();
+}
+
 - (void)actReinstall {
     if (!gBase) gBase = find_unityframework();
     install_damage(gDamageRaw);
@@ -778,7 +879,7 @@ static UIWindow *find_game_window(void) {
     if (!gHost) return;
     if (!gPanel) {
         CGSize s = gHost.bounds.size;
-        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.09, 260, 520)];
+        gPanel = [[AceGMPanel alloc] initWithFrame:CGRectMake(16, s.height * 0.09, 260, 566)];
         [gHost addSubview:gPanel];
         gPanel.hidden = NO;
         acegm_log(@"面板已打开");
@@ -906,6 +1007,7 @@ static void try_patch(void) {
     install_scale_hook();
     if (gScaleVal > 0) set_scale(gScaleVal);
     if (gInvOn)    apply_invincible(YES);
+    if (gImmuneOn) apply_immune(YES);
     if (gErrPassOn) apply_error_pass(YES);
     if (gUnlockOn)  apply_unlocks(YES);
     gPatched = YES;
