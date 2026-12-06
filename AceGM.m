@@ -222,16 +222,17 @@ static void install_speed(int mul) {
     if (!gBase) { acegm_log(@"跳过 install_speed: 基址未就绪"); return; }
     if (mul < 1) mul = 1;
     uintptr_t cave = gBase + OFF_CAVE_RATE;
-    uint32_t code[8];
+    uint32_t code[9];
     code[0] = enc_movz(9, (uint32_t)mul, 0);   // movz x9,#mul
     code[1] = 0x9B097C00u;                     // mul  x0,x0,x9
-    code[2] = 0xA9447BFDu;                     // ldp  x29,x30,[sp,#64]
-    code[3] = 0xA9434FF4u;                     // ldp  x20,x19,[sp,#48]
-    code[4] = 0xA94257F6u;                     // ldp  x22,x21,[sp,#32]
-    code[5] = 0xA9415FF8u;                     // ldp  x24,x23,[sp,#16]
-    code[6] = 0x910143FFu;                     // add  sp,sp,#0x50
-    code[7] = 0xD65F03C0u;                     // ret
-    patch_bytes(cave, code, 32);
+    code[2] = 0x8AA0FC00u;                     // bic  x0,x0,x0,asr#63  ← 原指令 max(x0,0)，必须保留
+    code[3] = 0xA9447BFDu;                     // ldp  x29,x30,[sp,#64]
+    code[4] = 0xA9434FF4u;                     // ldp  x20,x19,[sp,#48]
+    code[5] = 0xA94257F6u;                     // ldp  x22,x21,[sp,#32]
+    code[6] = 0xA9415FF8u;                     // ldp  x24,x23,[sp,#16]
+    code[7] = 0x910143FFu;                     // add  sp,sp,#0x50
+    code[8] = 0xD65F03C0u;                     // ret
+    patch_bytes(cave, code, 36);
     uint32_t b = enc_b(gBase + OFF_RATE_SITE, cave);
     patch_bytes(gBase + OFF_RATE_SITE, &b, 4);
     gSpeedMul = mul;

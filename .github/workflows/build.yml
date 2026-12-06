@@ -59,9 +59,9 @@ jobs:
         if: success()
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v6
-          name: AceGM v6
-          body: 弹壳战机 1.6.0 注入式 GM 动态库 v6（arm64）— 攻速倍率/绝对无敌/设置记忆 + 球改红底 + 窗口改弱引用修闪退
+          tag_name: v7
+          name: AceGM v7
+          body: 弹壳战机 1.6.0 注入式 GM 动态库 v7（arm64）— 攻速cave保留原 max(x0,0) 负值保护；红底奶龙球；绝对无敌；设置记忆
           files: AceGM.dylib
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
