@@ -1,0 +1,48 @@
+name: build-hokscan2
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'hokscan2/**'
+      - '.github/workflows/hokscan2.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hokscan2-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build HokScan2.dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang \
+            -arch arm64 -dynamiclib -fobjc-arc -O2 \
+            -isysroot "$SDK" -miphoneos-version-min=14.0 \
+            -framework UIKit -framework Foundation \
+            -install_name @executable_path/Frameworks/HokScan2.dylib \
+            hokscan2/HokScan2.m -o HokScan2.dylib
+          file HokScan2.dylib; ls -l HokScan2.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HokScan2-dylib
+          path: HokScan2.dylib
+          if-no-files-found: error
+      - name: Attach to release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: hokscan2
+          name: HokScan2 血量自动定位
+          body: 不用填任何数字。抓候选池 → 挨打掉血 → 筛变小的值。只读不写。
+          files: HokScan2.dylib
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
