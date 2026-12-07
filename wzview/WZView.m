@@ -1,20 +1,27 @@
-// WZView.m —— 王者荣耀 视距（相机距离）调节
+// WZView.m —— 王者荣耀 视距（相机距离）· 超保守版
 //
 // 逆向自 iOSkuka「王者视距」H5GG 脚本（config5.json featureModules.wzryView）：
 //   base = UnityFramework 模块基址
 //   p1   = *(u64*)(base + 0x1386FE10)
 //   p2   = *(u64*)(p1   + 0xB8)
-//   f32  =  (f32*)(p2   + 0x5DC)        ← 视距，直接写绝对值 0.1 ~ 9.9
+//   f32  =  (f32*)(p2   + 0x5DC)        ← 视距，直接写绝对值
 //
-// 与原版差异：H5GG 跨进程读写要巨魔的 task_for_pid；本 dylib 注进游戏进程内，
-// 用 _dyld_get_image_header 拿模块基址，全程 walk 自己进程的内存，不需要任何特权。
+// ─────────────────────────────────────────────────────────────
+// 为什么是 1.15 而不是 2.0：
+//   视距线性放大 N 倍 → 视野面积放大 N² 倍。
+//     2.00 → 面积 4.00 倍，信息获取量翻两番，行为统计上等同透视
+//     1.30 → 面积 1.69 倍，已有明显可测偏离
+//     1.15 → 面积 1.32 倍，落在「高分辨率屏 / 宽屏 / 高帧率」可解释范围内
+//   所以这版的上限不是"建议值"，是硬编码夹取：任何路径写进去的值都被夹在
+//   [1.00, 1.30]，代码层不给拉大的可能。
+// ─────────────────────────────────────────────────────────────
 //
-// 安全原则（比原版更严）：
+// 安全原则：
 //   1. 全部走 mach_vm_read_overwrite / mach_vm_write，坏地址返回错误码而不是 SIGSEGV
-//   2. 地址三道校验：≥0x100000000、8 字节对齐、<0x800000000000
+//   2. 地址三道校验：≥0x100000000、4 字节对齐、<0x800000000000
 //   3. 读到的 float 必须 |v|<1000 才认，否则不写
-//   4. 写之前记住原值，恢复时精确写回
-//   5. 一次都不改代码页
+//   4. 写之前记住原值；指针链换对象时不会把"我们自己写进去的值"误记成原值
+//   5. 一次都不改代码页，不 hook 任何函数
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -25,7 +32,6 @@
 #import <math.h>
 
 // iOS SDK 里 <mach/mach_vm.h> 是 #error 禁用的，但 mach_vm_* 符号在 libSystem 里导出。
-// 自己声明原型，比把代码页改成可写安全得多，也比裸解引用安全：坏地址返回错误码而不是 SIGSEGV。
 extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
                                            mach_vm_address_t address,
                                            mach_vm_size_t size,
@@ -39,8 +45,11 @@ extern kern_return_t mach_vm_write(vm_map_t target_task,
 #define MOD_OFF_A       0x1386FE10ULL   // UnityFramework + this  → 一级指针
 #define CHAIN1_OFF      0xB8ULL         // p1 + this              → 二级指针
 #define FINAL_OFF       0x5DCULL        // p2 + this              → f32 视距
-#define ZOOM_MIN        0.1
-#define ZOOM_MAX        9.9
+
+// ---- 硬夹取区间（核心改动）----
+#define ZOOM_MIN        1.00            // 低于原版没有意义
+#define ZOOM_MAX        1.30            // 上限锁死，超过一律夹回
+#define ZOOM_DEFAULT    1.15            // 启动默认值
 
 // ------------------------------------------------------------------ 日志
 static NSMutableArray<NSString *> *gLogs;
@@ -54,6 +63,14 @@ static void WZLog(NSString *fmt, ...) {
         if (gLogs.count > 400) [gLogs removeObjectAtIndex:0];
     }
     NSLog(@"[WZView] %@", s);
+}
+
+// 夹取：所有写入路径都必须先过这里
+static double clampZoom(double v) {
+    if (!(v == v)) return ZOOM_DEFAULT;          // NaN
+    if (v < ZOOM_MIN) return ZOOM_MIN;
+    if (v > ZOOM_MAX) return ZOOM_MAX;
+    return v;
 }
 
 // ------------------------------------------------------------------ 安全内存
@@ -111,7 +128,7 @@ static WZResult resolveChain(void) {
 
     uint64_t p1 = 0;
     if (!safeRead(a0, &p1, 8)) { r.reason = @"一级指针读取失败"; return r; }
-    if (!validAddr(p1)) { r.reason = @"一级指针未就绪（对局还没开始？）"; return r; }
+    if (!validAddr(p1)) { r.reason = @"一级指针未就绪"; return r; }
 
     uint64_t a1 = p1 + CHAIN1_OFF;
     if (!validAddr(a1)) { r.reason = @"一级地址异常"; return r; }
@@ -125,7 +142,10 @@ static WZResult resolveChain(void) {
 
     float cur = 0;
     if (!safeRead(fin, &cur, sizeof(float))) { r.reason = @"视距读取失败"; return r; }
-    if (!(fabsf(cur) < 1000.0f)) { r.reason = [NSString stringWithFormat:@"视距值异常 %.3f", cur]; return r; }
+    if (!(fabsf(cur) < 1000.0f)) {
+        r.reason = [NSString stringWithFormat:@"视距值异常 %.3f", cur];
+        return r;
+    }
 
     r.finalAddr = fin; r.value = cur; r.ok = YES; r.reason = @"ok";
     return r;
@@ -135,29 +155,39 @@ static WZResult resolveChain(void) {
 static BOOL     gActive       = NO;
 static uint64_t gOrigAddr     = 0;
 static float    gOrigValue    = 0;
-static double   gWantZoom     = 2.0;
-static BOOL     gKeepAlive    = YES;
+static double   gWantZoom     = ZOOM_DEFAULT;
+static BOOL     gHaveOrig     = NO;      // 是否抓到过真正的原值
 static uint64_t gLastAddr     = 0;
-static float    gLastValue    = 0;
 
 static BOOL applyZoom(double v) {
+    v = clampZoom(v);                    // 硬夹取，调用方给多大都出不去
     WZResult r = resolveChain();
     if (!r.ok) { WZLog(@"应用失败：%@", r.reason); return NO; }
-    if (!gActive || gOrigAddr != r.finalAddr) {
+
+    if (!gHaveOrig || gOrigAddr != r.finalAddr) {
+        // 指针链换了对象。只有当读到的值不像"我们自己写进去的"，才当成新原值。
+        // 否则会把 1.15 误记成原值，恢复时恢复成改过的值。
+        BOOL looksLikeOurs = (fabsf(r.value - (float)gWantZoom) < 0.005f);
+        if (!looksLikeOurs) {
+            gOrigValue = r.value;
+            gHaveOrig  = YES;
+            WZLog(@"记录原值 %.4f @0x%llx", gOrigValue, r.finalAddr);
+        } else {
+            WZLog(@"链换对象，读到的是自身写入值 %.4f，保留原值 %.4f", r.value, gOrigValue);
+        }
         gOrigAddr = r.finalAddr;
-        gOrigValue = r.value;
     }
+
     if (!safeWrite32(r.finalAddr, (float)v)) { WZLog(@"写入失败"); return NO; }
-    gActive = YES; gLastAddr = r.finalAddr; gLastValue = r.value;
-    WZLog(@"视距 → %.2f（原值 %.3f）@0x%llx", v, gOrigValue, r.finalAddr);
+    gActive = YES; gLastAddr = r.finalAddr;
+    WZLog(@"视距 → %.2f（原值 %.4f）@0x%llx", v, gOrigValue, r.finalAddr);
     return YES;
 }
 
 static BOOL restoreZoom(void) {
-    if (!gActive || !gOrigAddr) { WZLog(@"没有需要恢复的原值"); return NO; }
-    if (gOrigAddr != gLastAddr) { WZLog(@"对象已变化，跳过恢复"); gActive = NO; return NO; }
+    if (!gActive || !gOrigAddr || !gHaveOrig) { WZLog(@"没有需要恢复的原值"); return NO; }
     if (!safeWrite32(gOrigAddr, gOrigValue)) { WZLog(@"恢复写入失败"); return NO; }
-    WZLog(@"已恢复原值 %.3f", gOrigValue);
+    WZLog(@"已恢复原值 %.4f", gOrigValue);
     gActive = NO;
     return YES;
 }
@@ -166,6 +196,7 @@ static BOOL restoreZoom(void) {
 @interface WZPanel : UIView
 @property(nonatomic, strong) UISlider *zoomSlider;
 @property(nonatomic, strong) UILabel  *zoomLabel;
+@property(nonatomic, strong) UILabel  *hint;
 @property(nonatomic, strong) UILabel  *status;
 @property(nonatomic, strong) UIButton *applyBtn;
 @property(nonatomic, strong) UIButton *restoreBtn;
@@ -173,6 +204,7 @@ static BOOL restoreZoom(void) {
 - (void)actApply;
 - (void)actRestore;
 - (void)refreshLabel;
+- (void)refreshStatus;
 @end
 
 @implementation WZPanel
@@ -185,9 +217,9 @@ static BOOL restoreZoom(void) {
         self.layer.borderColor = [UIColor colorWithRed:1 green:0.62 blue:0.20 alpha:0.9].CGColor;
 
         UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(16, 12, 200, 26)];
-        t.text = @"王者视距";
+        t.text = @"王者视距 · 保守";
         t.textColor = [UIColor colorWithRed:1 green:0.66 blue:0.28 alpha:1];
-        t.font = [UIFont boldSystemFontOfSize:18];
+        t.font = [UIFont boldSystemFontOfSize:17];
         [self addSubview:t];
 
         self.closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -198,23 +230,30 @@ static BOOL restoreZoom(void) {
         [self.closeBtn addTarget:self action:@selector(actClose) forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:self.closeBtn];
 
-        self.zoomLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 48, 228, 22)];
+        self.zoomLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 46, 228, 22)];
         self.zoomLabel.textColor = [UIColor colorWithWhite:0.93 alpha:1];
         self.zoomLabel.font = [UIFont systemFontOfSize:14];
         [self addSubview:self.zoomLabel];
 
-        self.zoomSlider = [[UISlider alloc] initWithFrame:CGRectMake(16, 74, 228, 30)];
+        self.zoomSlider = [[UISlider alloc] initWithFrame:CGRectMake(16, 72, 228, 30)];
         self.zoomSlider.minimumValue = ZOOM_MIN;
-        self.zoomSlider.maximumValue = ZOOM_MAX;
+        self.zoomSlider.maximumValue = ZOOM_MAX;          // 滑块也拖不出上限
         self.zoomSlider.value = (float)gWantZoom;
+        self.zoomSlider.continuous = YES;
         self.zoomSlider.minimumTrackTintColor = [UIColor colorWithRed:1 green:0.62 blue:0.20 alpha:1];
         self.zoomSlider.maximumTrackTintColor = [UIColor colorWithWhite:0.3 alpha:1];
         self.zoomSlider.thumbTintColor = [UIColor whiteColor];
         [self.zoomSlider addTarget:self action:@selector(onSlide:) forControlEvents:UIControlEventValueChanged];
         [self addSubview:self.zoomSlider];
 
+        self.hint = [[UILabel alloc] initWithFrame:CGRectMake(16, 102, 228, 16)];
+        self.hint.text = @"上限锁死 1.30 · 视野面积约 +69%";
+        self.hint.textColor = [UIColor colorWithWhite:0.5 alpha:1];
+        self.hint.font = [UIFont systemFontOfSize:10];
+        [self addSubview:self.hint];
+
         self.applyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        self.applyBtn.frame = CGRectMake(16, 116, 110, 40);
+        self.applyBtn.frame = CGRectMake(16, 126, 110, 40);
         [self.applyBtn setTitle:@"应用视距" forState:UIControlStateNormal];
         self.applyBtn.backgroundColor = [UIColor colorWithRed:0.16 green:0.55 blue:0.34 alpha:1];
         self.applyBtn.layer.cornerRadius = 10;
@@ -224,7 +263,7 @@ static BOOL restoreZoom(void) {
         [self addSubview:self.applyBtn];
 
         self.restoreBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        self.restoreBtn.frame = CGRectMake(134, 116, 110, 40);
+        self.restoreBtn.frame = CGRectMake(134, 126, 110, 40);
         [self.restoreBtn setTitle:@"恢复原值" forState:UIControlStateNormal];
         self.restoreBtn.backgroundColor = [UIColor colorWithWhite:0.22 alpha:1];
         self.restoreBtn.layer.cornerRadius = 10;
@@ -233,11 +272,11 @@ static BOOL restoreZoom(void) {
         [self.restoreBtn addTarget:self action:@selector(actRestore) forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:self.restoreBtn];
 
-        self.status = [[UILabel alloc] initWithFrame:CGRectMake(16, 164, 228, 40)];
-        self.status.text = @"等待对局…";
+        self.status = [[UILabel alloc] initWithFrame:CGRectMake(16, 174, 228, 46)];
+        self.status.text = @"未生效 · 等待对局";
         self.status.textColor = [UIColor colorWithWhite:0.6 alpha:1];
         self.status.font = [UIFont systemFontOfSize:11];
-        self.status.numberOfLines = 2;
+        self.status.numberOfLines = 3;
         [self addSubview:self.status];
 
         [self refreshLabel];
@@ -246,14 +285,16 @@ static BOOL restoreZoom(void) {
 }
 
 - (void)refreshLabel {
-    self.zoomLabel.text = [NSString stringWithFormat:@"视距  %.1f   (范围 %.1f ~ %.1f)",
+    self.zoomLabel.text = [NSString stringWithFormat:@"视距  %.2f   (%.2f ~ %.2f)",
                            gWantZoom, ZOOM_MIN, ZOOM_MAX];
+    double area = gWantZoom * gWantZoom;
+    self.hint.text = [NSString stringWithFormat:@"视野面积 %.2f×  ·  上限锁死 %.2f", area, ZOOM_MAX];
 }
 
 - (void)onSlide:(UISlider *)s {
-    gWantZoom = (double)((int)(s.value * 10.0 + 0.5)) / 10.0;
-    if (gWantZoom < ZOOM_MIN) gWantZoom = ZOOM_MIN;
-    if (gWantZoom > ZOOM_MAX) gWantZoom = ZOOM_MAX;
+    // 步进 0.01，并且再夹一次（滑块理论上拖不出去，但别依赖 UI）
+    gWantZoom = clampZoom((double)((int)(s.value * 100.0 + 0.5)) / 100.0);
+    s.value = (float)gWantZoom;
     [self refreshLabel];
     if (gActive) [self actApply];
 }
@@ -262,7 +303,7 @@ static BOOL restoreZoom(void) {
     BOOL ok = applyZoom(gWantZoom);
     WZResult r = resolveChain();
     self.status.text = ok
-        ? [NSString stringWithFormat:@"已应用 %.1f\n原值 %.3f", gWantZoom, gOrigValue]
+        ? [NSString stringWithFormat:@"生效中 %.2f（面积 %.2f×）\n原始值 %.3f", gWantZoom, gWantZoom * gWantZoom, gOrigValue]
         : [NSString stringWithFormat:@"未写入：%@", r.reason];
     self.status.textColor = ok ? [UIColor colorWithRed:0.3 green:0.9 blue:0.55 alpha:1]
                                : [UIColor colorWithRed:1 green:0.45 blue:0.4 alpha:1];
@@ -274,18 +315,34 @@ static BOOL restoreZoom(void) {
     self.status.textColor = [UIColor colorWithWhite:0.6 alpha:1];
 }
 
+// 只刷新显示，绝不写内存。打开面板时用这个，避免"一点开就自动改"
+- (void)refreshStatus {
+    WZResult r = resolveChain();
+    if (!r.ok) {
+        self.status.text = [NSString stringWithFormat:@"未生效\n%@", r.reason];
+        self.status.textColor = [UIColor colorWithWhite:0.55 alpha:1];
+        return;
+    }
+    if (gActive && r.finalAddr == gOrigAddr) {
+        self.status.text = [NSString stringWithFormat:@"生效中 %.2f（面积 %.2f×）\n当前值 %.3f", gWantZoom, gWantZoom * gWantZoom, r.value];
+        self.status.textColor = [UIColor colorWithRed:0.3 green:0.9 blue:0.55 alpha:1];
+    } else {
+        self.status.text = [NSString stringWithFormat:@"未生效  游戏当前 %.3f\n点「应用视距」才写入", r.value];
+        self.status.textColor = [UIColor colorWithWhite:0.6 alpha:1];
+    }
+}
+
 - (void)actClose { self.hidden = YES; }
 
 @end
 
 // ------------------------------------------------------------------ 球
-static UIWindow *gWin;                 // __weak 持有，游戏重建 window 时自动置空
+static UIWindow *gWin;
 static UIButton *gBall;
 static WZPanel  *gPanel;
-static BOOL gBallVisible = YES;
-static CGPoint gBallPos;              // 球的当前位置（拖动后记住）
-static BOOL    gBallMoved = NO;       // 用户拖过没有
-static CGPoint gPanelPos;             // 面板当前位置
+static CGPoint gBallPos;
+static BOOL    gBallMoved = NO;
+static CGPoint gPanelPos;
 static BOOL    gPanelMoved = NO;
 
 static void copyLogs(void) {
@@ -308,7 +365,6 @@ static void togglePanel(void);
 @interface WZTap : NSObject <UIGestureRecognizerDelegate>
 @end
 
-// 把视图夹在父视图范围内，别拖出屏幕找不回来
 static void clampInto(UIView *v) {
     UIView *sup = v.superview;
     if (!sup) return;
@@ -316,7 +372,7 @@ static void clampInto(UIView *v) {
     CGPoint c = v.center;
     CGFloat hw = v.bounds.size.width / 2, hh = v.bounds.size.height / 2;
     if (c.x < hw) c.x = hw;
-    if (c.y < hh + 44) c.y = hh + 44;                       // 让开刘海/状态栏
+    if (c.y < hh + 44) c.y = hh + 44;
     if (c.x > b.size.width - hw) c.x = b.size.width - hw;
     if (c.y > b.size.height - hh - 20) c.y = b.size.height - hh - 20;
     v.center = c;
@@ -329,7 +385,6 @@ static void clampInto(UIView *v) {
     if (g.state == UIGestureRecognizerStateBegan) copyLogs();
 }
 
-// 球：整块可拖
 - (void)panBall:(UIPanGestureRecognizer *)g {
     UIView *v = g.view;
     if (g.state == UIGestureRecognizerStateBegan || g.state == UIGestureRecognizerStateChanged) {
@@ -342,7 +397,6 @@ static void clampInto(UIView *v) {
     }
 }
 
-// 面板：只从标题条开始拖，避免抢滑块的触摸
 - (void)panPanel:(UIPanGestureRecognizer *)g {
     UIView *v = g.view;
     if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
@@ -362,7 +416,6 @@ static void clampInto(UIView *v) {
     gPanelMoved = YES;
 }
 
-// 只允许从标题条（顶部 40pt）开始拖面板；球随便拖
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
     if (![g isKindOfClass:[UIPanGestureRecognizer class]]) return YES;
     if (g.view == gPanel) {
@@ -410,7 +463,7 @@ static void togglePanel(void) {
     gPanel.hidden = !gPanel.hidden;
     if (!gPanel.hidden) {
         [gPanel.superview bringSubviewToFront:gPanel];
-        [gPanel actApply];
+        [gPanel refreshStatus];      // 只读显示，打开面板不写内存
     }
 }
 
@@ -438,11 +491,11 @@ static void attachUI(void) {
     UIWindow *w = hostWindow();
     if (!w) return;
     if (!gBall) buildBall();
-    if (!gBall.superview) {         // 游戏换场景会被清掉，重新挂
+    if (!gBall.superview) {
         [w addSubview:gBall];
         if (!gBallMoved) gBall.center = CGPointMake(w.bounds.size.width - 44, w.bounds.size.height * 0.32);
     }
-    if (gBallMoved) {               // 拖过就守住位置，别被心跳拉回默认点
+    if (gBallMoved) {
         CGPoint c = gBall.center;
         if (fabs(c.x - gBallPos.x) > 0.5 || fabs(c.y - gBallPos.y) > 0.5) gBall.center = gBallPos;
     } else {
@@ -451,7 +504,7 @@ static void attachUI(void) {
     [w bringSubviewToFront:gBall];
 
     if (!gPanel) {
-        gPanel = [[WZPanel alloc] initWithFrame:CGRectMake(0, 0, 260, 220)];
+        gPanel = [[WZPanel alloc] initWithFrame:CGRectMake(0, 0, 260, 240)];
         gPanel.center = gPanelMoved ? gPanelPos
                                     : CGPointMake(w.bounds.size.width / 2, w.bounds.size.height / 2);
         gPanel.hidden = YES;
@@ -469,21 +522,23 @@ static void attachUI(void) {
 
 static void heartbeat(void) {
     attachUI();
-    if (gActive && gKeepAlive) {
+    if (gActive) {
         WZResult r = resolveChain();
         if (r.ok && r.finalAddr == gLastAddr) {
             float cur = 0;
-            if (safeRead(gLastAddr, &cur, sizeof(float)) && fabsf(cur - (float)gWantZoom) > 0.02f)
-                safeWrite32(gLastAddr, (float)gWantZoom);
+            double want = clampZoom(gWantZoom);      // 心跳也只写夹取后的值
+            if (safeRead(gLastAddr, &cur, sizeof(float)) && fabsf(cur - (float)want) > 0.02f)
+                safeWrite32(gLastAddr, (float)want);
         }
+        if (gPanel && !gPanel.hidden) [gPanel refreshStatus];
     }
 }
 
 // ------------------------------------------------------------------ 入口
 __attribute__((constructor))
 static void wz_init(void) {
-    WZLog(@"===== WZView 载入 · 视距链 %llx/%llx/%llx =====",
-          MOD_OFF_A, CHAIN1_OFF, FINAL_OFF);
+    WZLog(@"===== WZView 保守版载入 · %.2f~%.2f 默认 %.2f · 链 %llx/%llx/%llx =====",
+          ZOOM_MIN, ZOOM_MAX, ZOOM_DEFAULT, MOD_OFF_A, CHAIN1_OFF, FINAL_OFF);
 
     dispatch_async(dispatch_get_main_queue(), ^{
         __block int tries = 0;
