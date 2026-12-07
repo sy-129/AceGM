@@ -1,0 +1,62 @@
+name: build-wzview
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'wzview/**'
+      - '.github/workflows/wzview.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wzview-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show SDK
+        run: |
+          uname -m
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Build WZView.dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=14.0 \
+            -framework UIKit \
+            -framework Foundation \
+            -install_name @executable_path/Frameworks/WZView.dylib \
+            wzview/WZView.m -o WZView.dylib
+          ls -lh WZView.dylib
+          file WZView.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WZView-dylib
+          path: WZView.dylib
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: wzview-20261207
+          name: 王者视距 dylib
+          body: 王者荣耀（com.tencent.smoba 12.1.10103 / S45）相机视距调节。指针链 UnityFramework+0x1386FE10 → +0xB8 → +0x5DC 的 f32，0.1~9.9 可调，mach_vm_read/write 安全读写，只在进程内操作。
+          files: WZView.dylib
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
