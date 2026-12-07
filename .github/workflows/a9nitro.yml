@@ -6,9 +6,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
-concurrency:
-  group: a9nitro-build
-  cancel-in-progress: true
 jobs:
   build:
     runs-on: macos-15
