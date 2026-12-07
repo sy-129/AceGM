@@ -1,0 +1,38 @@
+name: build-a9nitro
+on:
+  push:
+    branches: [ main ]
+    paths: ['a9nitro/**', '.github/workflows/a9nitro.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: a9nitro-build
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build A9Nitro.dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc -O2 \
+            -isysroot "$SDK" -miphoneos-version-min=13.0 \
+            -framework UIKit -framework Foundation \
+            -install_name @executable_path/Frameworks/A9Nitro.dylib \
+            a9nitro/A9Nitro.m -o A9Nitro.dylib
+          file A9Nitro.dylib; ls -l A9Nitro.dylib
+      - uses: actions/upload-artifact@v4
+        with: {name: A9Nitro-dylib, path: A9Nitro.dylib, if-no-files-found: error}
+      - name: Attach to release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: a9nitro
+          name: 狂野飙车9 氮气定位
+          body: 抓浮点池 → 加速掉气 → 筛 → 锁定。只读定位 + 写入候选地址。
+          files: A9Nitro.dylib
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
