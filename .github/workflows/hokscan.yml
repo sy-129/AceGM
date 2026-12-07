@@ -1,0 +1,55 @@
+name: build-hokscan
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'hokscan/**'
+      - '.github/workflows/hokscan.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hokscan-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build HokScan.dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK=$SDK"
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=14.0 \
+            -framework UIKit \
+            -framework Foundation \
+            -install_name @executable_path/Frameworks/HokScan.dylib \
+            hokscan/HokScan.m -o HokScan.dylib
+          ls -lh HokScan.dylib
+          file HokScan.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HokScan-dylib
+          path: HokScan.dylib
+          if-no-files-found: error
+      - name: Attach to release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: hokscan
+          name: HokScan 血量定位诊断器
+          body: 王者荣耀血量地址定位。值搜索（int32 / float32 / f16.16）+ 两次交集，只读不写，mach_vm_read_overwrite 安全读。
+          files: HokScan.dylib
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
