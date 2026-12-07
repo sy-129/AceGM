@@ -1,0 +1,54 @@
+name: build-wzv2
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'wzv2/**'
+      - '.github/workflows/wzv2.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wzv2-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build WZView.dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang \
+            -arch arm64 -dynamiclib -O2 -g0 \
+            -fvisibility=hidden \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=13.0 \
+            -install_name @executable_path/Frameworks/WZView.dylib \
+            wzv2/wzv2.c -o WZView.dylib
+          echo "=== file ==="; file WZView.dylib
+          echo "=== 导出符号 (nm -gU) ==="; nm -gU WZView.dylib || true
+          echo "=== 依赖 ==="; otool -L WZView.dylib
+          echo "=== ObjC 段 ==="; otool -l WZView.dylib | grep -A2 objc_classname || echo "(无 __objc_classname)"
+          echo "=== strings 检查 ==="; strings -a WZView.dylib | grep -iE "UnityFramework|WZView|视距|NSLog" || echo "(无明文命中)"
+          echo "=== 大小 ==="; ls -l WZView.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WZView-dylib
+          path: WZView.dylib
+          if-no-files-found: error
+      - name: Attach to release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: wzv2-silent
+          name: WZView 静默版 v2
+          body: 纯 C，无 ObjC，无 UI，无日志，无 hook，不碰代码页。基准取自引擎当前值不做累乘，1.65 倍，450ms 幂等写入。
+          files: WZView.dylib
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
