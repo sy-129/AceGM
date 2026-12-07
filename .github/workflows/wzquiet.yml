@@ -1,0 +1,60 @@
+name: build-wzquiet
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'wzview/WZQuiet.c'
+      - '.github/workflows/wzquiet.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wzquiet-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build WZQuiet.dylib (纯 C，无 ObjC，无 UI)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -dynamiclib \
+            -O2 \
+            -fvisibility=hidden \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=14.0 \
+            -install_name @executable_path/Frameworks/WZQuiet.dylib \
+            wzview/WZQuiet.c -o WZQuiet.dylib
+          xcrun strip -x WZQuiet.dylib || true
+          ls -lh WZQuiet.dylib
+          file WZQuiet.dylib
+          echo "--- 字符串清点（应为空或不含业务字样）"
+          strings -a WZQuiet.dylib | grep -v '^[._]' | head -20 || true
+          echo "--- ObjC 类（应为 0）"
+          strings -a WZQuiet.dylib | grep -c 'OBJC_CLASS' || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WZQuiet-dylib
+          path: WZQuiet.dylib
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: wzquiet-20261207
+          name: 王者视距 · 静默版
+          body: 王者荣耀相机视距，纯 C 实现：无 ObjC 类、无 UI、无 hook、无字符串、代码页零改动。指针链 UnityFramework+0x1386FE10 → +0xB8 → +0x5DC 处的 f32，静默写入 2.0。
+          files: WZQuiet.dylib
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
