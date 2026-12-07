@@ -170,11 +170,11 @@ static NSMutableArray<NSNumber *> *recheck(NSArray<NSNumber *> *addrs, uint32_t 
         self.kind.selectedSegmentIndex = 0;
         [self addSubview:self.kind];
 
-        self.firstBtn = [self mkBtn:@"1 首次扫描" x:14 y:84 w:140 color:[UIColor colorWithRed:0.16 green:0.5 blue:0.75 alpha:1]];
+        self.firstBtn = [self mkBtn:@"1 首次扫描" x:14 y:84 w:140 h:38 color:[UIColor colorWithRed:0.16 green:0.5 blue:0.75 alpha:1]];
         [self.firstBtn addTarget:self action:@selector(actFirst) forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:self.firstBtn];
 
-        self.secondBtn = [self mkBtn:@"2 掉血后再扫" x:162 y:84 w:140 color:[UIColor colorWithRed:0.2 green:0.6 blue:0.4 alpha:1]];
+        self.secondBtn = [self mkBtn:@"2 掉血后再扫" x:162 y:84 w:140 h:38 color:[UIColor colorWithRed:0.2 green:0.6 blue:0.4 alpha:1]];
         [self.secondBtn addTarget:self action:@selector(actSecond) forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:self.secondBtn];
 
@@ -200,9 +200,9 @@ static NSMutableArray<NSNumber *> *recheck(NSArray<NSNumber *> *addrs, uint32_t 
     return self;
 }
 
-- (UIButton *)mkBtn:(NSString *)t x:(CGFloat)x y:(CGFloat)y w:(CGFloat)w color:(UIColor *)c {
+- (UIButton *)mkBtn:(NSString *)t x:(CGFloat)x y:(CGFloat)y w:(CGFloat)w h:(CGFloat)h color:(UIColor *)c {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    b.frame = CGRectMake(x, y, w, 38);
+    b.frame = CGRectMake(x, y, w, h);
     [b setTitle:t forState:UIControlStateNormal];
     b.backgroundColor = c;
     b.layer.cornerRadius = 8;
@@ -230,7 +230,7 @@ static NSMutableArray<NSNumber *> *recheck(NSArray<NSNumber *> *addrs, uint32_t 
             NSMutableString *s = [NSMutableString string];
             [s appendFormat:@"扫了 %.0f MB，命中 %lu 个\n", scanned / 1048576.0, (unsigned long)hits.count];
             for (NSUInteger i = 0; i < hits.count && i < 12; i++)
-                [s appendFormat:@"0x%llx\n", hits[i].unsignedLongLongValue];
+                [s appendFormat:@"0x%llx\n", [(NSNumber *)hits[i] unsignedLongLongValue]];
             if (hits.count > 12) [s appendFormat:@"…还有 %lu 个\n", (unsigned long)(hits.count - 12)];
             self.result.text = s;
             self.status.text = [NSString stringWithFormat:@"首次 %lu 个候选，掉血后再扫", (unsigned long)hits.count];
@@ -252,7 +252,7 @@ static NSMutableArray<NSNumber *> *recheck(NSArray<NSNumber *> *addrs, uint32_t 
             NSMutableString *s = [NSMutableString string];
             [s appendFormat:@"复核后剩 %lu 个\n", (unsigned long)keep.count];
             for (NSUInteger i = 0; i < keep.count && i < 20; i++)
-                [s appendFormat:@"0x%llx\n", keep[i].unsignedLongLongValue];
+                [s appendFormat:@"0x%llx\n", [(NSNumber *)keep[i] unsignedLongLongValue]];
             self.result.text = s;
             self.status.text = [NSString stringWithFormat:@"剩 %lu 个候选", (unsigned long)keep.count];
         });
