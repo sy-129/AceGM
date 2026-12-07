@@ -19,11 +19,22 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
 #import <mach-o/dyld.h>
 #import <sys/sysctl.h>
 #import <dlfcn.h>
 #import <math.h>
+
+// iOS SDK 里 <mach/mach_vm.h> 是 #error 禁用的，但 mach_vm_* 符号在 libSystem 里导出。
+// 自己声明原型，比把代码页改成可写安全得多，也比裸解引用安全：坏地址返回错误码而不是 SIGSEGV。
+extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
+                                           mach_vm_address_t address,
+                                           mach_vm_size_t size,
+                                           mach_vm_address_t data,
+                                           mach_vm_size_t *outsize);
+extern kern_return_t mach_vm_write(vm_map_t target_task,
+                                   mach_vm_address_t address,
+                                   vm_offset_t data,
+                                   mach_msg_type_number_t dataCnt);
 
 #define MOD_OFF_A       0x1386FE10ULL   // UnityFramework + this  → 一级指针
 #define CHAIN1_OFF      0xB8ULL         // p1 + this              → 二级指针
