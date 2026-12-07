@@ -10,6 +10,8 @@
 #import <mach/vm_prot.h>
 #import <math.h>
 #import <unistd.h>
+#import <pthread.h>
+#import <stdlib.h>
 
 #ifndef VM_REGION_BASIC_INFO_64
 #define VM_REGION_BASIC_INFO_64 9
