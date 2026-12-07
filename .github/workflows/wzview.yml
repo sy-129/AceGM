@@ -54,9 +54,9 @@ jobs:
         if: success()
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: wzview-20261207
-          name: 王者视距 dylib
-          body: 王者荣耀（com.tencent.smoba 12.1.10103 / S45）相机视距调节。指针链 UnityFramework+0x1386FE10 → +0xB8 → +0x5DC 的 f32，0.1~9.9 可调，mach_vm_read/write 安全读写，只在进程内操作。
+          tag_name: wzview-conservative
+          name: 王者视距 · 保守版 dylib
+          body: 王者荣耀（com.tencent.smoba 12.1.10103 / S45）相机视距 · 超保守版。指针链 UnityFramework+0x1386FE10 → +0xB8 → +0x5DC 的 f32。区间硬夹取 1.00~1.30，默认 1.15（视野面积约 1.32 倍，落在高分辨率设备可解释范围内）。滑块与心跳两条写入路径都过 clampZoom，代码层不给拉大的可能。mach_vm_read_overwrite / mach_vm_write 安全读写，不改代码页、不 hook 任何函数。
           files: WZView.dylib
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
