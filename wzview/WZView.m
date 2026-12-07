@@ -283,6 +283,10 @@ static UIWindow *gWin;                 // __weak 持有，游戏重建 window �
 static UIButton *gBall;
 static WZPanel  *gPanel;
 static BOOL gBallVisible = YES;
+static CGPoint gBallPos;              // 球的当前位置（拖动后记住）
+static BOOL    gBallMoved = NO;       // 用户拖过没有
+static CGPoint gPanelPos;             // 面板当前位置
+static BOOL    gPanelMoved = NO;
 
 static void copyLogs(void) {
     NSString *all = nil;
@@ -301,20 +305,83 @@ static void copyLogs(void) {
 
 static void togglePanel(void);
 
-@interface WZTap : NSObject
+@interface WZTap : NSObject <UIGestureRecognizerDelegate>
 @end
 
+// 把视图夹在父视图范围内，别拖出屏幕找不回来
+static void clampInto(UIView *v) {
+    UIView *sup = v.superview;
+    if (!sup) return;
+    CGRect b = sup.bounds;
+    CGPoint c = v.center;
+    CGFloat hw = v.bounds.size.width / 2, hh = v.bounds.size.height / 2;
+    if (c.x < hw) c.x = hw;
+    if (c.y < hh + 44) c.y = hh + 44;                       // 让开刘海/状态栏
+    if (c.x > b.size.width - hw) c.x = b.size.width - hw;
+    if (c.y > b.size.height - hh - 20) c.y = b.size.height - hh - 20;
+    v.center = c;
+}
+
 @implementation WZTap
-- (void)tap:(id)s       { togglePanel(); }
+- (void)tap:(id)s { togglePanel(); }
+
 - (void)longPress:(UILongPressGestureRecognizer *)g {
     if (g.state == UIGestureRecognizerStateBegan) copyLogs();
 }
+
+// 球：整块可拖
+- (void)panBall:(UIPanGestureRecognizer *)g {
+    UIView *v = g.view;
+    if (g.state == UIGestureRecognizerStateBegan || g.state == UIGestureRecognizerStateChanged) {
+        CGPoint d = [g translationInView:v.superview];
+        v.center = CGPointMake(v.center.x + d.x, v.center.y + d.y);
+        [g setTranslation:CGPointZero inView:v.superview];
+        clampInto(v);
+        gBallPos = v.center;
+        gBallMoved = YES;
+    }
+}
+
+// 面板：只从标题条开始拖，避免抢滑块的触摸
+- (void)panPanel:(UIPanGestureRecognizer *)g {
+    UIView *v = g.view;
+    if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
+        gPanelPos = v.center;
+        gPanelMoved = YES;
+        return;
+    }
+    if (g.state != UIGestureRecognizerStateBegan && g.state != UIGestureRecognizerStateChanged) return;
+    CGPoint d = [g translationInView:v.superview];
+    CGRect f = v.frame;
+    f.origin.x += d.x;
+    f.origin.y += d.y;
+    v.frame = f;
+    [g setTranslation:CGPointZero inView:v.superview];
+    clampInto(v);
+    gPanelPos = v.center;
+    gPanelMoved = YES;
+}
+
+// 只允许从标题条（顶部 40pt）开始拖面板；球随便拖
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    if (![g isKindOfClass:[UIPanGestureRecognizer class]]) return YES;
+    if (g.view == gPanel) {
+        CGPoint p = [g locationInView:g.view];
+        return p.y <= 40;
+    }
+    return YES;
+}
 @end
+
+static WZTap *tapTarget(void) {
+    static WZTap *t = nil;
+    if (!t) t = [WZTap new];
+    return t;
+}
 
 static void buildBall(void) {
     if (gBall) return;
-    static WZTap *tap = nil;
-    if (!tap) tap = [WZTap new];
+    WZTap *tap = tapTarget();
 
     gBall = [WZBall buttonWithType:UIButtonTypeCustom];
     gBall.frame = CGRectMake(0, 0, 52, 52);
@@ -331,6 +398,11 @@ static void buildBall(void) {
         [[UILongPressGestureRecognizer alloc] initWithTarget:tap action:@selector(longPress:)];
     lp.minimumPressDuration = 1.0;
     [gBall addGestureRecognizer:lp];
+
+    UIPanGestureRecognizer *pn =
+        [[UIPanGestureRecognizer alloc] initWithTarget:tap action:@selector(panBall:)];
+    pn.delegate = tap;
+    [gBall addGestureRecognizer:pn];
 }
 
 static void togglePanel(void) {
@@ -366,16 +438,31 @@ static void attachUI(void) {
     UIWindow *w = hostWindow();
     if (!w) return;
     if (!gBall) buildBall();
-    if (!gBall.superview)           // 游戏换场景会被清掉，重新挂
+    if (!gBall.superview) {         // 游戏换场景会被清掉，重新挂
         [w addSubview:gBall];
-    gBall.center = CGPointMake(w.bounds.size.width - 44, w.bounds.size.height * 0.32);
+        if (!gBallMoved) gBall.center = CGPointMake(w.bounds.size.width - 44, w.bounds.size.height * 0.32);
+    }
+    if (gBallMoved) {               // 拖过就守住位置，别被心跳拉回默认点
+        CGPoint c = gBall.center;
+        if (fabs(c.x - gBallPos.x) > 0.5 || fabs(c.y - gBallPos.y) > 0.5) gBall.center = gBallPos;
+    } else {
+        gBallPos = gBall.center;
+    }
     [w bringSubviewToFront:gBall];
 
     if (!gPanel) {
         gPanel = [[WZPanel alloc] initWithFrame:CGRectMake(0, 0, 260, 220)];
-        gPanel.center = CGPointMake(w.bounds.size.width / 2, w.bounds.size.height / 2);
+        gPanel.center = gPanelMoved ? gPanelPos
+                                    : CGPointMake(w.bounds.size.width / 2, w.bounds.size.height / 2);
         gPanel.hidden = YES;
+
+        WZTap *tap = tapTarget();
+        UIPanGestureRecognizer *pn =
+            [[UIPanGestureRecognizer alloc] initWithTarget:tap action:@selector(panPanel:)];
+        pn.delegate = tap;
+        [gPanel addGestureRecognizer:pn];
     }
+    if (gPanelMoved) gPanel.center = gPanelPos;
     if (!gPanel.superview) [w addSubview:gPanel];
     if (!gPanel.hidden) [w bringSubviewToFront:gPanel];
 }
