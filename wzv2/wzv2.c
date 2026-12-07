@@ -14,6 +14,11 @@
 #include <string.h>
 #include <time.h>
 #include <stdint.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 // ---------------------------------------------------------------- 常量表
 #define OFF_CHAIN1      0x1386FE10ULL
@@ -23,7 +28,7 @@
 #define RATE            1.65f
 #define TICK_MS         450L
 
-#define VAL_MIN         1.0f
+#define VAL_MIN         0.05f
 #define VAL_HARD_CAP    3000.0f
 #define EQ_EPS          0.02f
 #define DRIFT_EPS       0.02f
@@ -58,6 +63,25 @@ static __attribute__((visibility("hidden"))) uint64_t  g_p2     = 0;
 static __attribute__((visibility("hidden"))) float     g_ref    = 0.0f;
 static __attribute__((visibility("hidden"))) float     g_last   = 0.0f;
 static __attribute__((visibility("hidden"))) int       g_hasref = 0;
+
+// 诊断日志：只写沙盒 Documents，最多 120 行。定位完可以整段删掉。
+static __attribute__((visibility("hidden"))) int g_loglines = 0;
+static __attribute__((visibility("hidden"))) void dlog(const char *fmt, ...) {
+    if (g_loglines > 120) return;
+    g_loglines++;
+    const char *home = getenv("HOME");
+    if (!home) return;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/Documents/wzv2log.txt", home);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    char buf[256];
+    va_list ap; va_start(ap, fmt);
+    int len = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (len > 0) (void)!write(fd, buf, (size_t)len);
+    close(fd);
+}
 
 // ---------------------------------------------------------------- 模块查找
 // "UnityFramework" 每字节 XOR 0x5A
@@ -119,6 +143,7 @@ int tick(void) {
 
     uint64_t p1 = 0, p2 = 0;
     if (read_qword((uint64_t)g_base + OFF_CHAIN1, &p1) != E_OK) {
+        dlog("[read p1 fail] base=%p\n", (void*)g_base);
         g_hasref = 0; g_p2 = 0; return E_READ;
     }
     if (p1 == 0) { g_hasref = 0; g_p2 = 0; return E_P1_NULL; }
@@ -154,13 +179,17 @@ int tick(void) {
     if (target < floorv) target = floorv;
     if (target > VAL_HARD_CAP) target = VAL_HARD_CAP;
 
+    dlog("[tick] base=%p p1=%p p2=%p cur=%.4f ref=%.4f target=%.4f hasref=%d\n",
+         (void*)g_base, (void*)p1, (void*)p2, cur, g_ref, target, g_hasref);
+
     // 幂等：已经生效就不重复写
-    if (fabsf(cur - target) <= EQ_EPS) return E_OK;
+    if (fabsf(cur - target) <= EQ_EPS) { dlog("[skip] already eq\n"); return E_OK; }
 
     kern_return_t kr = mach_vm_write(mach_task_self(),
                                      (mach_vm_address_t)(p2 + OFF_VAL),
                                      (vm_offset_t)&target,
                                      (mach_msg_type_number_t)sizeof(float));
+    dlog("[write] kr=%d val=%.4f\n", (int)kr, target);
     if (kr != KERN_SUCCESS) return E_WRITE;
     g_last = target;
     return E_OK;
@@ -182,6 +211,7 @@ void *worker_entry(void *arg) {
 
 __attribute__((constructor))
 static void wzv2_start(void) {
+    dlog("=== wzv2 start pid=%d RATE=%.2f ===\n", (int)getpid(), (double)RATE);
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) return;
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
