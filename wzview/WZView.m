@@ -335,7 +335,7 @@ static void clampInto(UIView *v) {
     if (g.state == UIGestureRecognizerStateBegan || g.state == UIGestureRecognizerStateChanged) {
         CGPoint d = [g translationInView:v.superview];
         v.center = CGPointMake(v.center.x + d.x, v.center.y + d.y);
-        [g setTranslation:CGPointZero inView:v.superview];
+        [g setTranslation:CGPointMake(0, 0) inView:v.superview];
         clampInto(v);
         gBallPos = v.center;
         gBallMoved = YES;
@@ -356,7 +356,7 @@ static void clampInto(UIView *v) {
     f.origin.x += d.x;
     f.origin.y += d.y;
     v.frame = f;
-    [g setTranslation:CGPointZero inView:v.superview];
+    [g setTranslation:CGPointMake(0, 0) inView:v.superview];
     clampInto(v);
     gPanelPos = v.center;
     gPanelMoved = YES;
