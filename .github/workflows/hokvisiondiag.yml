@@ -1,0 +1,35 @@
+name: build-hokvisiondiag
+on:
+  push:
+    branches: [ main ]
+    paths: ['hokvision/HokVisionDiag.m', '.github/workflows/hokvisiondiag.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build HokVisionDiag.dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc -O2 \
+            -isysroot "$SDK" -miphoneos-version-min=13.0 \
+            -framework UIKit -framework Foundation \
+            -install_name @executable_path/Frameworks/HokVisionDiag.dylib -Wl,-x \
+            hokvision/HokVisionDiag.m -o HokVisionDiag.dylib
+          file HokVisionDiag.dylib; ls -l HokVisionDiag.dylib
+      - uses: actions/upload-artifact@v4
+        with: {name: HokVisionDiag-dylib, path: HokVisionDiag.dylib, if-no-files-found: error}
+      - name: Attach to release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: hokvisiondiag
+          name: 王者 诊断角标版
+          body: 屏幕左上角显示状态：OK/base/p2/cur_ok/cls/L/M/n。截图发我。
+          files: HokVisionDiag.dylib
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
