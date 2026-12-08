@@ -178,7 +178,7 @@ static fn_tobj p_type_get_object;
 static fn_ctype p_class_get_type;
 
 static void *g_lib = NULL;
-static int g_il2cpp_ok = 0;
+static int g_ok = 0;
 
 static void *sym(const char *n) {
     void *p = NULL;
@@ -189,7 +189,7 @@ static void *sym(const char *n) {
 }
 
 static int il2cpp_resolve(void) {
-    if (g_il2cpp_ok) return 1;
+    if (g_ok) return 1;
     g_lib = dlopen(S_ufpath, RTLD_LAZY);
     if (!g_lib) g_lib = dlopen(S_modname, RTLD_LAZY);
     if (!g_lib) g_lib = dlopen(NULL, RTLD_LAZY);
@@ -205,7 +205,7 @@ static int il2cpp_resolve(void) {
     p_class_get_type = (fn_ctype)sym(S_s_cgt);
     dlog("[i] lib=%p dom=%p cls=%p\n", g_lib, (void*)p_domain_get, (void*)p_class_from_name);
     if (!p_domain_get || !p_domain_get_assemblies || !p_assembly_get_image || !p_class_from_name) return 0;
-    g_il2cpp_ok = 1;
+    g_ok = 1;
     return 1;
 }
 

@@ -17,7 +17,7 @@ jobs:
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -O2 \
             -isysroot "$SDK" -miphoneos-version-min=13.0 \
-            -install_name @executable_path/Frameworks/HokVision.dylib \
+            -install_name @executable_path/Frameworks/HokVision.dylib -Wl,-x \
             hokvision/HokVision.m -o HokVision.dylib
           file HokVision.dylib; ls -l HokVision.dylib
           strings -a HokVision.dylib | grep -iE "UnityFramework|mprotect|patch" || true
