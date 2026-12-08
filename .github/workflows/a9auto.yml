@@ -1,0 +1,35 @@
+name: build-a9auto
+on:
+  push:
+    branches: [ main ]
+    paths: ['a9auto/**', '.github/workflows/a9auto.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build A9Auto.dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc -O2 \
+            -isysroot "$SDK" -miphoneos-version-min=13.0 \
+            -framework UIKit -framework Foundation \
+            -install_name @executable_path/Frameworks/A9Auto.dylib \
+            a9auto/A9Auto.m -o A9Auto.dylib
+          file A9Auto.dylib; ls -l A9Auto.dylib
+      - uses: actions/upload-artifact@v4
+        with: {name: A9Auto-dylib, path: A9Auto.dylib, if-no-files-found: error}
+      - name: Attach to release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: a9auto
+          name: 狂野飙车9 氮气全自动
+          body: 装上即可，正常跑一局自动识别氮气并锁定峰值。
+          files: A9Auto.dylib
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
