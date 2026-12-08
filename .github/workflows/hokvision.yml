@@ -1,0 +1,35 @@
+name: build-hokvision
+on:
+  push:
+    branches: [ main ]
+    paths: ['hokvision/**', '.github/workflows/hokvision.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build HokVision.dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -O2 \
+            -isysroot "$SDK" -miphoneos-version-min=13.0 \
+            -install_name @executable_path/Frameworks/HokVision.dylib \
+            hokvision/HokVision.m -o HokVision.dylib
+          file HokVision.dylib; ls -l HokVision.dylib
+          strings -a HokVision.dylib | grep -iE "UnityFramework|mprotect|patch" || true
+      - uses: actions/upload-artifact@v4
+        with: {name: HokVision-dylib, path: HokVision.dylib, if-no-files-found: error}
+      - name: Attach to release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: hokvision
+          name: 王者荣耀 视距165+可见位
+          body: 静默视距 1.65 + 运行时可见位强制。日志写 Documents/hokvision.txt
+          files: HokVision.dylib
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
