@@ -269,6 +269,8 @@ extern kern_return_t mach_vm_read_overwrite(vm_map_t, mach_vm_address_t, mach_vm
 extern kern_return_t mach_vm_write(vm_map_t, mach_vm_address_t, vm_offset_t, mach_msg_type_number_t);
 
 static uintptr_t g_base = 0;
+static volatile uint64_t g_p1_dbg = 0;
+static volatile float g_cur_dbg = 0.0f;
 static uint64_t  g_p2 = 0;
 static float     g_prev = 0.0f;
 static int       g_stable = 0;
@@ -293,9 +295,11 @@ static void zoom_tick(void) {
     }
     uint64_t p1 = 0, p2 = 0;
     if (rd_q((uint64_t)g_base + OFF_CHAIN1, &p1) != 0 || p1 == 0) { g_p2 = 0; g_stable = 0; return; }
+    g_p1_dbg = p1;
     if (rd_q(p1 + OFF_P1, &p2) != 0 || p2 == 0) { g_p2 = 0; g_stable = 0; return; }
     float cur = 0.0f;
     if (rd_f(p2 + OFF_VAL, &cur) != 0) { g_p2 = 0; g_stable = 0; return; }
+    g_cur_dbg = cur;
 
     if (p2 != g_p2) { g_p2 = p2; g_prev = cur; g_stable = 0; return; }
     if (fabsf(cur - g_prev) > 0.001f) { g_prev = cur; g_stable = 0; return; }
@@ -370,32 +374,52 @@ static void vis_tick(void) {
 
 
 // ---------------------------------------------------------------- 角标
+static void *g_win = NULL;
 static void ui_show(const char *txt) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        UILabel *lb = (__bridge UILabel *)g_ui_label;
-        if (!lb) {
-            for (UIWindow *w in UIApplication.sharedApplication.windows) {
-                if (!w.isKeyWindow) continue;
-                lb = [[UILabel alloc] initWithFrame:CGRectMake(10, 70, 520, 54)];
-                lb.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
-                lb.textColor = [UIColor colorWithRed:0.2 green:1.0 blue:0.35 alpha:1.0];
-                lb.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
-                lb.numberOfLines = 4;
-                lb.userInteractionEnabled = NO;
-                [w addSubview:lb];
-                g_ui_label = (__bridge void *)lb;
-                break;
+        UIWindow *win = (__bridge UIWindow *)g_win;
+        if (!win || win.hidden) {
+            UIWindowScene *sc = nil;
+            for (UIScene *cs in UIApplication.sharedApplication.connectedScenes) {
+                if ([cs isKindOfClass:[UIWindowScene class]]) { sc = (UIWindowScene *)cs; break; }
             }
+            if (sc) {
+                win = [[UIWindow alloc] initWithWindowScene:sc];
+            } else if (UIApplication.sharedApplication.keyWindow) {
+                win = UIApplication.sharedApplication.keyWindow;
+            }
+            if (!win) return;
+            win.windowLevel = UIWindowLevelAlert + 100.0;
+            win.backgroundColor = [UIColor clearColor];
+            win.rootViewController = [[UIViewController alloc] init];
+            win.userInteractionEnabled = NO;
+            win.hidden = NO;
+            g_win = (__bridge void *)win;
         }
-        if (lb) lb.text = [NSString stringWithUTF8String:txt];
+        UILabel *lb = nil;
+        for (UIView *v in win.rootViewController.view.subviews) {
+            if ([v isKindOfClass:[UILabel class]]) { lb = (UILabel *)v; break; }
+        }
+        if (!lb) {
+            CGFloat w = win.bounds.size.width > 100 ? win.bounds.size.width - 20 : 480;
+            lb = [[UILabel alloc] initWithFrame:CGRectMake(10, 70, w, 60)];
+            lb.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+            lb.textColor = [UIColor colorWithRed:0.2 green:1.0 blue:0.35 alpha:1.0];
+            lb.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+            lb.numberOfLines = 4;
+            lb.userInteractionEnabled = NO;
+            [win.rootViewController.view addSubview:lb];
+        }
+        lb.text = [NSString stringWithUTF8String:txt];
     });
 }
 
 static void ui_tick(void) {
-    char b[320];
-    snprintf(b, sizeof(b), "OK=%d base=%p\np2=%llx cur_ok=%d\ncls=%p L=%zu M=%zu\nn=%d tick=%ld",
-             g_ok, (void *)g_base, (unsigned long long)g_p2, (int)g_zoom_ok,
-             g_actor, g_off_logic, g_off_mesh, g_vis_count, g_vis_tickn);
+    char b[400];
+    snprintf(b, sizeof(b), "LOAD ok=%d\nmod=%p p1=%llx\np2=%llx cur=%.2f ok=%d\ncls=%p L=%zu n=%d",
+             g_ok, (void *)g_base, (unsigned long long)g_p1_dbg,
+             (unsigned long long)g_p2, (double)g_cur_dbg, (int)g_zoom_ok,
+             g_actor, g_off_logic, g_vis_count);
     ui_show(b);
 }
 
