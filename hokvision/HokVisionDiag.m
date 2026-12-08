@@ -24,7 +24,8 @@
 #include <dlfcn.h>
 #import <UIKit/UIKit.h>
 
-static void *g_ui_label = NULL;
+static UIWindow *g_uiwin;
+static UILabel  *g_uilabel;
 static void ui_show(const char *txt);
 
 // ---------------------------------------------------------------- 相机
@@ -373,45 +374,46 @@ static void vis_tick(void) {
 }
 
 
-// ---------------------------------------------------------------- 角标
-static void *g_win = NULL;
+// ---------------------------------------------------------------- 角标（ARC 强引用，不存 void*）
 static void ui_show(const char *txt) {
+    NSString *str = [NSString stringWithUTF8String:txt];
     dispatch_async(dispatch_get_main_queue(), ^{
-        UIWindow *win = (__bridge UIWindow *)g_win;
-        if (!win || win.hidden) {
-            UIWindowScene *sc = nil;
+        @try {
+            UIWindow *host = nil;
             for (UIScene *cs in UIApplication.sharedApplication.connectedScenes) {
-                if ([cs isKindOfClass:[UIWindowScene class]]) { sc = (UIWindowScene *)cs; break; }
+                if (![cs isKindOfClass:[UIWindowScene class]]) continue;
+                for (UIWindow *w in ((UIWindowScene *)cs).windows) {
+                    if (w.isKeyWindow) { host = w; break; }
+                }
+                if (host) break;
             }
-            if (sc) {
-                win = [[UIWindow alloc] initWithWindowScene:sc];
-            } else if (UIApplication.sharedApplication.keyWindow) {
-                win = UIApplication.sharedApplication.keyWindow;
+            if (!host) host = UIApplication.sharedApplication.keyWindow;
+            if (!host) return;
+
+            if (!g_uilabel || g_uilabel.window != host) {
+                CGFloat w = host.bounds.size.width > 100 ? host.bounds.size.width - 16 : 480;
+                UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(8, 64, w, 62)];
+                lb.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+                lb.textColor = [UIColor colorWithRed:0.2 green:1.0 blue:0.35 alpha:1.0];
+                lb.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+                lb.numberOfLines = 4;
+                lb.userInteractionEnabled = NO;
+                lb.tag = 0x484F4B31;
+                [host addSubview:lb];
+                [host bringSubviewToFront:lb];
+                g_uilabel = lb;
             }
-            if (!win) return;
-            win.windowLevel = UIWindowLevelAlert + 100.0;
-            win.backgroundColor = [UIColor clearColor];
-            win.rootViewController = [[UIViewController alloc] init];
-            win.userInteractionEnabled = NO;
-            win.hidden = NO;
-            g_win = (__bridge void *)win;
+            g_uilabel.text = str;
+        } @catch (NSException *e) {
+            (void)e;
         }
-        UILabel *lb = nil;
-        for (UIView *v in win.rootViewController.view.subviews) {
-            if ([v isKindOfClass:[UILabel class]]) { lb = (UILabel *)v; break; }
-        }
-        if (!lb) {
-            CGFloat w = win.bounds.size.width > 100 ? win.bounds.size.width - 20 : 480;
-            lb = [[UILabel alloc] initWithFrame:CGRectMake(10, 70, w, 60)];
-            lb.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
-            lb.textColor = [UIColor colorWithRed:0.2 green:1.0 blue:0.35 alpha:1.0];
-            lb.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
-            lb.numberOfLines = 4;
-            lb.userInteractionEnabled = NO;
-            [win.rootViewController.view addSubview:lb];
-        }
-        lb.text = [NSString stringWithUTF8String:txt];
     });
+}
+
+static void crash_log(NSException *e) {
+    dlog("!!! EXC %s: %s\n",
+         [[e name] UTF8String] ? [[e name] UTF8String] : "?",
+         [[e reason] UTF8String] ? [[e reason] UTF8String] : "?");
 }
 
 static void ui_tick(void) {
@@ -440,6 +442,7 @@ static void *vis_worker(void *a) {
 __attribute__((constructor))
 static void start_worker(void) {
     decode_names();
+    NSSetUncaughtExceptionHandler(&crash_log);
     dlog("=== start pid=%d abs=%.2f ===\n", (int)getpid(), (double)ZOOM_ABS);
     ui_show("HokVisionDiag 已加载");
     pthread_attr_t attr;
