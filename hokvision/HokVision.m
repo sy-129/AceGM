@@ -1,13 +1,13 @@
 // HokVision.m —— 王者荣耀 静默视距（绝对锁 1.65）+ 可见位强制
 //
-// 修订重点（上一版把相机搞进地形的教训）：
-//   * 相机不再 "当前值 × 1.65"：任何乘法在加载画面/切场景抓到坏基准都会算出离谱值
-//   * 改为绝对目标 1.65f，且必须连续 STABLE_TICKS 个 tick 值都不变才写
-//   * 目标对象变化（p2 变）→ 立刻回到观察态，不写
-//   * 值超出 [SANE_MIN, SANE_MAX] → 判为异常帧，不写
-//   * 可见位完全独立：不参与相机判断，SetVisible 方法调用默认关闭
-//
-// 常量约束：不 mprotect、不 patch __TEXT，只写可写内存。
+// 本版相比上一版的修订：
+//   1) 相机不再 "当前值 × 倍率"，改为绝对目标 1.65f；乘法在加载画面/切场景
+//      抓到坏基准会算出离谱值（上一版相机钻进地形就是这个原因）
+//   2) 目标对象变化 → 回观察态；值连续 3 个 tick 不变才写；超出合理区间不写
+//   3) 可见位与相机完全独立，SetVisible 方法调用默认关闭（只写字段，最稳）
+//   4) 全部敏感字符串 XOR 0x5A 运行时解码：UnityFramework / ActorLinker /
+//      _logicVisible / _meshVisible / il2cpp_* 在二进制里无明文
+// 约束：不 mprotect、不改任何 __TEXT 字节，只写可写内存。
 
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
@@ -28,7 +28,7 @@
 #define OFF_P1          0xB8ULL
 #define OFF_VAL         0x5DCULL
 
-#define ZOOM_ABS        1.65f     // 绝对目标，不做乘法
+#define ZOOM_ABS        1.65f
 #define ZOOM_TICK_MS    200L
 #define SANE_MIN        0.05f
 #define SANE_MAX        30.0f
@@ -37,25 +37,103 @@
 
 // ---------------------------------------------------------------- 可见位
 #define ENABLE_VIS       1
-#define USE_SETVISIBLE   0        // 方法调用默认关：只写字段，稳
+#define USE_SETVISIBLE   0
 #define VIS_TICK_MS      40L
 #define VIS_REFRESH      50L
 #define VIS_MAX          96
 #define IL2CPP_ARR_LEN   0x18UL
 #define IL2CPP_ARR_DATA  0x20UL
 
+// ---------------------------------------------------------------- 编码串
+static const unsigned char k_ufpath[67] = {0x1a,0x3f,0x22,0x3f,0x39,0x2f,0x2e,0x3b,0x38,0x36,0x3f,0x05,0x2a,0x3b,0x2e,0x32,0x75,0x1c,0x28,0x3b,0x37,0x3f,0x2d,0x35,0x28,0x31,0x29,0x75,0x0f,0x34,0x33,0x2e,0x23,0x1c,0x28,0x3b,0x37,0x3f,0x2d,0x35,0x28,0x31,0x74,0x3c,0x28,0x3b,0x37,0x3f,0x2d,0x35,0x28,0x31,0x75,0x0f,0x34,0x33,0x2e,0x23,0x1c,0x28,0x3b,0x37,0x3f,0x2d,0x35,0x28,0x31};
+static const unsigned char k_modname[14] = {0x0f,0x34,0x33,0x2e,0x23,0x1c,0x28,0x3b,0x37,0x3f,0x2d,0x35,0x28,0x31};
+static const unsigned char k_ns[24] = {0x1b,0x29,0x29,0x3f,0x2e,0x29,0x74,0x09,0x39,0x28,0x33,0x2a,0x2e,0x29,0x74,0x1d,0x3b,0x37,0x3f,0x16,0x35,0x3d,0x33,0x39};
+static const unsigned char k_actor[11] = {0x1b,0x39,0x2e,0x35,0x28,0x16,0x33,0x34,0x31,0x3f,0x28};
+static const unsigned char k_flogic[13] = {0x05,0x36,0x35,0x3d,0x33,0x39,0x0c,0x33,0x29,0x33,0x38,0x36,0x3f};
+static const unsigned char k_fmesh[12] = {0x05,0x37,0x3f,0x29,0x32,0x0c,0x33,0x29,0x33,0x38,0x36,0x3f};
+static const unsigned char k_uobjns[11] = {0x0f,0x34,0x33,0x2e,0x23,0x1f,0x34,0x3d,0x33,0x34,0x3f};
+static const unsigned char k_uobj[6] = {0x15,0x38,0x30,0x3f,0x39,0x2e};
+static const unsigned char k_setvis[10] = {0x09,0x3f,0x2e,0x0c,0x33,0x29,0x33,0x38,0x36,0x3f};
+static const unsigned char k_find1[17] = {0x1c,0x33,0x34,0x3e,0x15,0x38,0x30,0x3f,0x39,0x2e,0x29,0x15,0x3c,0x0e,0x23,0x2a,0x3f};
+static const unsigned char k_find2[17] = {0x1c,0x33,0x34,0x3e,0x15,0x38,0x30,0x3f,0x39,0x2e,0x29,0x18,0x23,0x0e,0x23,0x2a,0x3f};
+static const unsigned char k_s_dom[17] = {0x33,0x36,0x68,0x39,0x2a,0x2a,0x05,0x3e,0x35,0x37,0x3b,0x33,0x34,0x05,0x3d,0x3f,0x2e};
+static const unsigned char k_s_doma[28] = {0x33,0x36,0x68,0x39,0x2a,0x2a,0x05,0x3e,0x35,0x37,0x3b,0x33,0x34,0x05,0x3d,0x3f,0x2e,0x05,0x3b,0x29,0x29,0x3f,0x37,0x38,0x36,0x33,0x3f,0x29};
+static const unsigned char k_s_aimg[25] = {0x33,0x36,0x68,0x39,0x2a,0x2a,0x05,0x3b,0x29,0x29,0x3f,0x37,0x38,0x36,0x23,0x05,0x3d,0x3f,0x2e,0x05,0x33,0x37,0x3b,0x3d,0x3f};
+static const unsigned char k_s_cfn[22] = {0x33,0x36,0x68,0x39,0x2a,0x2a,0x05,0x39,0x36,0x3b,0x29,0x29,0x05,0x3c,0x28,0x35,0x37,0x05,0x34,0x3b,0x37,0x3f};
+static const unsigned char k_s_cgfn[32] = {0x33,0x36,0x68,0x39,0x2a,0x2a,0x05,0x39,0x36,0x3b,0x29,0x29,0x05,0x3d,0x3f,0x2e,0x05,0x3c,0x33,0x3f,0x36,0x3e,0x05,0x3c,0x28,0x35,0x37,0x05,0x34,0x3b,0x37,0x3f};
+static const unsigned char k_s_fgo[23] = {0x33,0x36,0x68,0x39,0x2a,0x2a,0x05,0x3c,0x33,0x3f,0x36,0x3e,0x05,0x3d,0x3f,0x2e,0x05,0x35,0x3c,0x3c,0x29,0x3f,0x2e};
+static const unsigned char k_s_cgmfn[33] = {0x33,0x36,0x68,0x39,0x2a,0x2a,0x05,0x39,0x36,0x3b,0x29,0x29,0x05,0x3d,0x3f,0x2e,0x05,0x37,0x3f,0x2e,0x32,0x35,0x3e,0x05,0x3c,0x28,0x35,0x37,0x05,0x34,0x3b,0x37,0x3f};
+static const unsigned char k_s_rinv[21] = {0x33,0x36,0x68,0x39,0x2a,0x2a,0x05,0x28,0x2f,0x34,0x2e,0x33,0x37,0x3f,0x05,0x33,0x34,0x2c,0x35,0x31,0x3f};
+static const unsigned char k_s_tgo[22] = {0x33,0x36,0x68,0x39,0x2a,0x2a,0x05,0x2e,0x23,0x2a,0x3f,0x05,0x3d,0x3f,0x2e,0x05,0x35,0x38,0x30,0x3f,0x39,0x2e};
+static const unsigned char k_s_cgt[21] = {0x33,0x36,0x68,0x39,0x2a,0x2a,0x05,0x39,0x36,0x3b,0x29,0x29,0x05,0x3d,0x3f,0x2e,0x05,0x2e,0x23,0x2a,0x3f};
+static const unsigned char k_logpath[17] = {0x75,0x1e,0x35,0x39,0x2f,0x37,0x3f,0x34,0x2e,0x29,0x75,0x32,0x31,0x74,0x36,0x35,0x3d};
+static char S_ufpath[68];
+static char S_modname[15];
+static char S_ns[25];
+static char S_actor[12];
+static char S_flogic[14];
+static char S_fmesh[13];
+static char S_uobjns[12];
+static char S_uobj[7];
+static char S_setvis[11];
+static char S_find1[18];
+static char S_find2[18];
+static char S_s_dom[18];
+static char S_s_doma[29];
+static char S_s_aimg[26];
+static char S_s_cfn[23];
+static char S_s_cgfn[33];
+static char S_s_fgo[24];
+static char S_s_cgmfn[34];
+static char S_s_rinv[22];
+static char S_s_tgo[23];
+static char S_s_cgt[22];
+static char S_logpath[18];
+
+static void dec1(const unsigned char *p, int n, char *o) {
+    for (int i = 0; i < n; i++) o[i] = (char)(p[i] ^ 0x5A);
+    o[n] = 0;
+}
+static int g_decoded = 0;
+static void decode_names(void) {
+    if (g_decoded) return;
+    g_decoded = 1;
+    dec1(k_ufpath, 67, S_ufpath);
+    dec1(k_modname, 14, S_modname);
+    dec1(k_ns, 24, S_ns);
+    dec1(k_actor, 11, S_actor);
+    dec1(k_flogic, 13, S_flogic);
+    dec1(k_fmesh, 12, S_fmesh);
+    dec1(k_uobjns, 11, S_uobjns);
+    dec1(k_uobj, 6, S_uobj);
+    dec1(k_setvis, 10, S_setvis);
+    dec1(k_find1, 17, S_find1);
+    dec1(k_find2, 17, S_find2);
+    dec1(k_s_dom, 17, S_s_dom);
+    dec1(k_s_doma, 28, S_s_doma);
+    dec1(k_s_aimg, 25, S_s_aimg);
+    dec1(k_s_cfn, 22, S_s_cfn);
+    dec1(k_s_cgfn, 32, S_s_cgfn);
+    dec1(k_s_fgo, 23, S_s_fgo);
+    dec1(k_s_cgmfn, 33, S_s_cgmfn);
+    dec1(k_s_rinv, 21, S_s_rinv);
+    dec1(k_s_tgo, 22, S_s_tgo);
+    dec1(k_s_cgt, 21, S_s_cgt);
+    dec1(k_logpath, 17, S_logpath);
+}
+
 // ---------------------------------------------------------------- 日志
 static int g_loglines = 0;
 static void dlog(const char *fmt, ...) {
-    if (g_loglines > 500) return;
+    if (g_loglines > 400) return;
     g_loglines++;
     const char *home = getenv("HOME");
     if (!home) return;
     char path[512];
-    snprintf(path, sizeof(path), "%s/Documents/hokvision.txt", home);
+    snprintf(path, sizeof(path), "%s%s", home, S_logpath);
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd < 0) return;
-    char buf[320];
+    char buf[288];
     va_list ap; va_start(ap, fmt);
     int len = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
@@ -64,23 +142,14 @@ static void dlog(const char *fmt, ...) {
 }
 
 // ---------------------------------------------------------------- 模块
-// "UnityFramework" 每字节 XOR 0x5A
-static const unsigned char kEncName[15] = {
-    0x0F, 0x34, 0x33, 0x2E, 0x23, 0x1C, 0x28, 0x3B,
-    0x37, 0x3F, 0x2D, 0x35, 0x28, 0x31, 0x5A
-};
 static uintptr_t find_module(void) {
-    char name[24];
-    memset(name, 0, sizeof(name));
-    for (int i = 0; i < 15; i++) name[i] = (char)(kEncName[i] ^ 0x5A);
     uintptr_t found = 0;
     uint32_t total = _dyld_image_count();
     for (uint32_t i = 0; i < total; i++) {
         const char *nm = _dyld_get_image_name(i);
         if (nm == NULL) continue;
-        if (strstr(nm, name) != NULL) { found = (uintptr_t)_dyld_get_image_header(i); break; }
+        if (strstr(nm, S_modname) != NULL) { found = (uintptr_t)_dyld_get_image_header(i); break; }
     }
-    memset(name, 0, sizeof(name));
     return found;
 }
 
@@ -107,12 +176,12 @@ static fn_inv p_runtime_invoke;
 static fn_tobj p_type_get_object;
 static fn_ctype p_class_get_type;
 
-static void *g_uf = NULL;
+static void *g_lib = NULL;
 static int g_il2cpp_ok = 0;
 
 static void *sym(const char *n) {
     void *p = NULL;
-    if (g_uf) p = dlsym(g_uf, n);
+    if (g_lib) p = dlsym(g_lib, n);
     if (!p) p = dlsym(RTLD_DEFAULT, n);
     if (!p) p = dlsym(RTLD_NEXT, n);
     return p;
@@ -120,22 +189,20 @@ static void *sym(const char *n) {
 
 static int il2cpp_resolve(void) {
     if (g_il2cpp_ok) return 1;
-    g_uf = dlopen("@executable_path/Frameworks/UnityFramework.framework/UnityFramework", RTLD_LAZY);
-    if (!g_uf) g_uf = dlopen("UnityFramework", RTLD_LAZY);
-    if (!g_uf) g_uf = dlopen(NULL, RTLD_LAZY);
-    p_domain_get = (fn0)sym("il2cpp_domain_get");
-    p_domain_get_assemblies = (fn_asm)sym("il2cpp_domain_get_assemblies");
-    p_assembly_get_image = (fn_img)sym("il2cpp_assembly_get_image");
-    p_class_from_name = (fn_cls)sym("il2cpp_class_from_name");
-    p_class_get_field_from_name = (fn_fld)sym("il2cpp_class_get_field_from_name");
-    p_field_get_offset = (fn_foff)sym("il2cpp_field_get_offset");
-    p_class_get_method_from_name = (fn_mth)sym("il2cpp_class_get_method_from_name");
-    p_runtime_invoke = (fn_inv)sym("il2cpp_runtime_invoke");
-    p_type_get_object = (fn_tobj)sym("il2cpp_type_get_object");
-    p_class_get_type = (fn_ctype)sym("il2cpp_class_get_type");
-    dlog("[il] uf=%p dom=%p cls=%p fld=%p off=%p inv=%p\n",
-         g_uf, (void*)p_domain_get, (void*)p_class_from_name,
-         (void*)p_class_get_field_from_name, (void*)p_field_get_offset, (void*)p_runtime_invoke);
+    g_lib = dlopen(S_ufpath, RTLD_LAZY);
+    if (!g_lib) g_lib = dlopen(S_modname, RTLD_LAZY);
+    if (!g_lib) g_lib = dlopen(NULL, RTLD_LAZY);
+    p_domain_get = (fn0)sym(S_s_dom);
+    p_domain_get_assemblies = (fn_asm)sym(S_s_doma);
+    p_assembly_get_image = (fn_img)sym(S_s_aimg);
+    p_class_from_name = (fn_cls)sym(S_s_cfn);
+    p_class_get_field_from_name = (fn_fld)sym(S_s_cgfn);
+    p_field_get_offset = (fn_foff)sym(S_s_fgo);
+    p_class_get_method_from_name = (fn_mth)sym(S_s_cgmfn);
+    p_runtime_invoke = (fn_inv)sym(S_s_rinv);
+    p_type_get_object = (fn_tobj)sym(S_s_tgo);
+    p_class_get_type = (fn_ctype)sym(S_s_cgt);
+    dlog("[i] lib=%p dom=%p cls=%p\n", g_lib, (void*)p_domain_get, (void*)p_class_from_name);
     if (!p_domain_get || !p_domain_get_assemblies || !p_assembly_get_image || !p_class_from_name) return 0;
     g_il2cpp_ok = 1;
     return 1;
@@ -144,7 +211,7 @@ static int il2cpp_resolve(void) {
 static void *g_actor = NULL;
 static size_t g_off_logic = 0;
 static size_t g_off_mesh = 0;
-static const void *g_set_visible = NULL;
+static const void *g_setvis = NULL;
 static void *g_objcls = NULL;
 static const void *g_find = NULL;
 static int g_vis_ready = 0;
@@ -154,39 +221,39 @@ static void resolve_vis(void) {
     if (!il2cpp_resolve()) return;
     size_t n = 0;
     const void **as = p_domain_get_assemblies(p_domain_get(), &n);
-    if (!as || n == 0) { dlog("[vis] no assemblies\n"); return; }
+    if (!as || n == 0) { dlog("[v] no asm\n"); g_vis_ready = 1; return; }
     for (size_t i = 0; i < n && !g_actor; i++) {
         void *img = p_assembly_get_image(as[i]);
         if (!img) continue;
-        void *k = p_class_from_name(img, "Assets.Scripts.GameLogic", "ActorLinker");
-        if (!k) k = p_class_from_name(img, "", "ActorLinker");
+        void *k = p_class_from_name(img, S_ns, S_actor);
+        if (!k) k = p_class_from_name(img, "", S_actor);
         if (k) g_actor = k;
     }
-    dlog("[vis] ActorLinker=%p asm=%zu\n", g_actor, n);
+    dlog("[v] cls=%p asm=%zu\n", g_actor, n);
     if (!g_actor) { g_vis_ready = 1; return; }
     if (p_class_get_field_from_name && p_field_get_offset) {
-        void *fl = p_class_get_field_from_name(g_actor, "_logicVisible");
-        void *fm = p_class_get_field_from_name(g_actor, "_meshVisible");
+        void *fl = p_class_get_field_from_name(g_actor, S_flogic);
+        void *fm = p_class_get_field_from_name(g_actor, S_fmesh);
         if (fl) g_off_logic = p_field_get_offset(fl);
         if (fm) g_off_mesh = p_field_get_offset(fm);
-        dlog("[vis] off logic=%zu mesh=%zu\n", g_off_logic, g_off_mesh);
+        dlog("[v] off L=%zu M=%zu\n", g_off_logic, g_off_mesh);
     }
     if (p_class_get_method_from_name) {
-        g_set_visible = p_class_get_method_from_name(g_actor, "SetVisible", 1);
-        dlog("[vis] SetVisible=%p\n", (void*)g_set_visible);
+        g_setvis = p_class_get_method_from_name(g_actor, S_setvis, 1);
+        dlog("[v] sv=%p\n", (void*)g_setvis);
     }
     if (p_class_get_type && p_type_get_object && p_runtime_invoke) {
         for (size_t i = 0; i < n && !g_objcls; i++) {
             void *img = p_assembly_get_image(as[i]);
             if (!img) continue;
-            void *k = p_class_from_name(img, "UnityEngine", "Object");
+            void *k = p_class_from_name(img, S_uobjns, S_uobj);
             if (k) g_objcls = k;
         }
         if (g_objcls) {
-            g_find = p_class_get_method_from_name(g_objcls, "FindObjectsOfType", 1);
-            if (!g_find) g_find = p_class_get_method_from_name(g_objcls, "FindObjectsByType", 2);
+            g_find = p_class_get_method_from_name(g_objcls, S_find1, 1);
+            if (!g_find) g_find = p_class_get_method_from_name(g_objcls, S_find2, 2);
         }
-        dlog("[vis] Obj=%p find=%p\n", g_objcls, (void*)g_find);
+        dlog("[v] obj=%p find=%p\n", g_objcls, (void*)g_find);
     }
     g_vis_ready = 1;
 }
@@ -225,19 +292,15 @@ static void zoom_tick(void) {
     float cur = 0.0f;
     if (rd_f(p2 + OFF_VAL, &cur) != 0) { g_p2 = 0; g_stable = 0; return; }
 
-    // 目标对象变了 → 回观察态，绝不写
     if (p2 != g_p2) { g_p2 = p2; g_prev = cur; g_stable = 0; return; }
-
-    // 值还在跳（加载 / 切场景 / 引擎每帧重算）→ 继续观察
     if (fabsf(cur - g_prev) > 0.001f) { g_prev = cur; g_stable = 0; return; }
     if (g_stable < STABLE_TICKS) { g_stable++; return; }
 
-    // 稳定了。只接受合理区间内的值
-    if (!(cur >= SANE_MIN && cur < SANE_MAX)) { dlog("[zoom] out of range cur=%.3f skip\n", cur); return; }
+    if (!(cur >= SANE_MIN && cur < SANE_MAX)) { dlog("[z] oor %.3f\n", cur); return; }
     g_zoom_ok = 1;
     if (fabsf(cur - ZOOM_ABS) <= EQ_EPS) return;
 
-    dlog("[zoom] p2=%p cur=%.4f -> %.4f\n", (void*)p2, cur, (double)ZOOM_ABS);
+    dlog("[z] cur=%.4f -> %.4f\n", cur, (double)ZOOM_ABS);
     float v = ZOOM_ABS;
     kern_return_t kr = mach_vm_write(mach_task_self(), (mach_vm_address_t)(p2 + OFF_VAL),
                                      (vm_offset_t)&v, (mach_msg_type_number_t)sizeof(float));
@@ -256,7 +319,7 @@ static void poke_visible(void *obj) {
 
 static void vis_tick(void) {
 #if ENABLE_VIS
-    if (!g_zoom_ok) return;              // 相机没稳定 = 不在战斗里，不动可见位
+    if (!g_zoom_ok) return;
     resolve_vis();
     if (!g_vis_ready || !g_actor) return;
     static void *arr = NULL;
@@ -275,10 +338,10 @@ static void vis_tick(void) {
         }
         if (arr) {
             g_vis_count = (int)*(uintptr_t *)((char *)arr + IL2CPP_ARR_LEN);
-            dlog("[vis] n=%ld arr=%p len=%d\n", g_vis_tickn, arr, g_vis_count);
+            dlog("[v] n=%ld len=%d\n", g_vis_tickn, g_vis_count);
         } else {
             g_vis_count = 0;
-            dlog("[vis] n=%ld find failed find=%p\n", g_vis_tickn, (void*)g_find);
+            dlog("[v] n=%ld fail\n", g_vis_tickn);
         }
     }
     if (!arr || g_vis_count <= 0) return;
@@ -289,9 +352,9 @@ static void vis_tick(void) {
         if (!o) continue;
         poke_visible(o);
 #if USE_SETVISIBLE
-        if (g_set_visible && p_runtime_invoke) {
+        if (g_setvis && p_runtime_invoke) {
             uint8_t one = 1; void *p[1]; p[0] = &one;
-            (void)p_runtime_invoke(g_set_visible, o, p, NULL);
+            (void)p_runtime_invoke(g_setvis, o, p, NULL);
         }
 #endif
     }
@@ -315,8 +378,9 @@ static void *vis_worker(void *a) {
 }
 
 __attribute__((constructor))
-static void hokvision_start(void) {
-    dlog("=== HokVision start pid=%d ABS=%.2f ===\n", (int)getpid(), (double)ZOOM_ABS);
+static void start_worker(void) {
+    decode_names();
+    dlog("=== start pid=%d abs=%.2f ===\n", (int)getpid(), (double)ZOOM_ABS);
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) return;
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
